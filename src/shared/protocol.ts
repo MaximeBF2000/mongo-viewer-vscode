@@ -14,6 +14,19 @@ export interface FindRequest extends QueryInput {
   requestId: string;
   page: number;
   pageSize: number;
+  /** Text search only: start a new scan rather than continuing the current one. */
+  fresh?: boolean;
+}
+
+export interface SearchInfo {
+  terms: string[];
+  scanned: number;
+  matched: number;
+  /** The whole collection was searched, so `matched` is the final total. */
+  done: boolean;
+  timedOut: boolean;
+  /** Nothing matched exactly, so these results are close matches. */
+  near: boolean;
 }
 
 export interface FindResult {
@@ -22,6 +35,7 @@ export interface FindResult {
   ms: number;
   page: number;
   pageSize: number;
+  search?: SearchInfo;
 }
 
 export interface CountResult {
@@ -131,6 +145,8 @@ export interface SavedQuery extends QueryInput {
 
 export interface FieldEdit { id: string; path: string[]; value: string }
 
+export interface FieldSetInput { path: string[]; value: string; expected?: string }
+
 export type BulkScope = { ids: string[] } | { query: QueryInput };
 
 export type ExportScope =
@@ -183,6 +199,7 @@ export interface CollectionApi {
   deleteDocuments: [{ ids: string[] }, number];
   deleteByQuery: [{ query: QueryInput }, number];
   updateField: [FieldEdit, void];
+  updateFields: [{ id: string; sets: FieldSetInput[] }, boolean];
   removeField: [{ id: string; path: string[] }, boolean];
   bulkUpdate: [{ scope: BulkScope; update: string }, number];
   promptBulkUpdate: [{ scope: BulkScope; count: number }, number];
@@ -205,7 +222,8 @@ export interface CollectionApi {
 export type CollectionEvent =
   | { name: 'refresh' }
   | { name: 'setTab'; tab: CollectionTab }
-  | { name: 'aiProgress'; requestId: string; status: string };
+  | { name: 'aiProgress'; requestId: string; status: string }
+  | { name: 'searchProgress'; requestId: string; scanned: number; matched: number; total: number | null; docs: WireDoc[] };
 
 export interface ConnectionFormData {
   id?: string;

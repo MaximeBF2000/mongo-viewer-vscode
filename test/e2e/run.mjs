@@ -205,14 +205,12 @@ await run('query: field and operator autocomplete', async () => {
   const f = await fresh();
   const filter = f.locator('textarea[aria-label="Filter"]');
   await filter.click();
-  await filter.press('Control+a');
   await filter.pressSequentially('{ add');
   await waitFor(async () => (await f.locator('.completion').count()) > 0, 'field completions');
   expect(/address/.test(await f.locator('.completions').innerText()), 'address suggested');
   await shot(page, '06-autocomplete');
   await filter.press('Tab');
-  const v1 = await filter.inputValue();
-  expect(/address/.test(v1), `completed: ${v1}`);
+  await waitFor(async () => /address/.test(await filter.inputValue()), 'completed text', 3000);
   await f.locator('[aria-label="Reset query"]').click();
 });
 
@@ -244,17 +242,17 @@ await run('JSON and Tree views show nested data', async () => {
   await f.locator('.tree-view .t-row').first().waitFor();
   const row = f.locator('.tree-view .doc-card').first().locator('.t-row', { hasText: 'address' });
   expect(/Object/.test(await row.innerText()), 'tree shows type');
+  eq(await f.locator('.tree-view .doc-card').first().locator('.t-row', { hasText: 'city' }).count(), 0, 'objects start collapsed');
+  await row.click();
   await f.locator('.tree-view .doc-card').first().locator('.t-row', { hasText: 'city' }).waitFor();
-  await row.click();
-  await waitFor(async () => (await f.locator('.tree-view .doc-card').first().locator('.t-row', { hasText: 'city' }).count()) === 0, 'collapse');
-  await row.click();
   await shot(page, '08-tree');
   await f.locator('[role=radio][aria-label^="Table"]').click();
 });
 
 await run('open a document, edit with Cmd+S, types preserved', async () => {
   const f = await fresh();
-  await f.locator('.doc-table tbody tr').first().locator('td').nth(2).dblclick();
+  await f.locator('.doc-table tbody tr').first().hover();
+  await f.locator('.doc-table tbody tr').first().locator('[aria-label="Edit document in a tab"]').click();
   await page.locator('.tab.active', { hasText: '.mongodoc' }).waitFor({ timeout: 10000 });
   const editor = page.locator('.editor-instance .monaco-editor').first();
   await waitFor(async () => /ObjectId/.test(await editor.innerText()), 'document text');
@@ -328,7 +326,8 @@ await run('auto-save never writes to the database', async () => {
   writeFileSync(settingsPath, JSON.stringify({ ...JSON.parse(original), 'files.autoSave': 'afterDelay', 'files.autoSaveDelay': 200 }));
   await sleep(800);
   const row = f.locator('.doc-table tbody tr').nth(2);
-  await row.locator('td').nth(await colIndex(f, 'name')).dblclick();
+  await row.hover();
+  await row.locator('[aria-label="Edit document in a tab"]').click();
   await page.locator('.tab.active', { hasText: '.mongodoc' }).waitFor();
   await page.locator('.editor-instance .monaco-editor').first().waitFor();
   await sleep(500);
@@ -351,9 +350,9 @@ await run('viewer refreshes after a save, and inline field edits work', async ()
   const cell = f.locator('.doc-table tbody tr').first().locator('td').nth(await colIndex(f, 'name'));
   await cell.click({ button: 'right' });
   await f.locator('.menu-item', { hasText: 'Edit Value' }).click();
-  await f.locator('.dialog textarea').fill('"Edited Name"');
-  await shot(page, '13-edit-field');
-  await f.locator('.dialog .btn.primary').click();
+  await f.locator('.inline-editor textarea').fill('"Edited Name"');
+  await f.locator('.inline-editor textarea').press('Enter');
+  await f.locator('.doc-table tbody tr').first().locator('button', { hasText: 'Update' }).click();
   await waitFor(async () => (await myapp.collection('users').findOne({ _id: id })).name === 'Edited Name', 'field updated');
   await waitFor(async () => /Edited Name/.test(await f.locator('.doc-table tbody tr').first().innerText()), 'cell refreshed');
 
@@ -783,6 +782,366 @@ await run('bad connection string shows a clear error', async () => {
   await waitFor(async () => /starts with mongodb/.test(await appText(f)), 'format error');
   await shot(page, '35-connection-error');
   await f.locator('button', { hasText: 'Cancel' }).click();
+});
+
+await run('every icon button has a working, descriptive tooltip', async () => {
+  const f = await fresh();
+  const noTip = await f.evaluate(() => [...document.querySelectorAll('button, [role=radio]')]
+    .filter((b) => !b.textContent.trim() && !b.getAttribute('title') && !b.dataset.tip).map((b) => b.outerHTML.slice(0, 120)));
+  eq(noTip.length, 0, `icon buttons with no tooltip: ${noTip.join(' | ')}`);
+  const tip = f.locator('.mv-tooltip');
+  const hoverTip = async (selector, re) => {
+    await f.locator('.topbar').hover();
+    await f.locator(selector).first().hover({ force: true });
+    await waitFor(async () => (await tip.isVisible()) && re.test(await tip.innerText()), `tooltip on ${selector}`, 3000);
+  };
+  await hoverTip('[aria-label="Export or copy results"]', /Export or copy results as JSON or CSV/);
+  await shot(page, '46-tooltip');
+  await hoverTip('[aria-label="Explain this query"]', /Explain this query: show the plan/);
+  await hoverTip('[aria-label="Open this query in a playground"]', /playground/);
+  await hoverTip('[aria-label^="JSON view"]', /JSON view/);
+  await hoverTip('[aria-label="Import documents from a JSON file"]', /Import documents/);
+  // Disabled buttons need one most of all, because it says why.
+  await hoverTip('[aria-label="Reset query"]', /Clear the filter/);
+  await f.locator('.topbar').click();
+  await waitFor(async () => !(await tip.isVisible()), 'tooltip hides');
+});
+
+await run('tree view starts collapsed, with expand and collapse all shown only when useful', async () => {
+  const f = await fresh();
+  await f.locator('[role=radio][aria-label^="Tree"]').click();
+  const card = f.locator('.tree-view .doc-card').first();
+  await card.waitFor();
+  await card.hover();
+  const rows = () => card.locator('.t-row').count();
+  const collapsedCount = await rows();
+  eq(await card.locator('[aria-label="Expand all fields"]').count(), 1, 'expand all offered');
+  eq(await card.locator('[aria-label="Collapse all fields"]').count(), 0, 'nothing to collapse yet');
+  await shot(page, '47-tree-collapsed');
+  await card.locator('[aria-label="Expand all fields"]').click();
+  await waitFor(async () => (await rows()) > collapsedCount, 'expanded');
+  await card.locator('.t-row', { hasText: 'geo' }).waitFor();
+  await card.locator('.t-row', { hasText: 'lat' }).waitFor();
+  eq(await card.locator('[aria-label="Expand all fields"]').count(), 0, 'nothing left to expand');
+  eq(await card.locator('[aria-label="Collapse all fields"]').count(), 1, 'collapse all offered');
+  await shot(page, '48-tree-expanded');
+  await card.locator('[aria-label="Collapse all fields"]').click();
+  await waitFor(async () => (await rows()) === collapsedCount, 'collapsed again');
+  // A document with no nested values has nothing to expand at all.
+  const s = await fresh('sessions');
+  await s.locator('[role=radio][aria-label^="Tree"]').click();
+  const flat = s.locator('.tree-view .doc-card').first();
+  await flat.hover();
+  eq(await flat.locator('[aria-label="Expand all fields"], [aria-label="Collapse all fields"]').count(), 0, 'flat document');
+  await s.locator('[role=radio][aria-label^="JSON"]').click();
+  const json = s.locator('.json-view .doc-card').first();
+  await json.hover();
+  eq(await json.locator('[aria-label="Expand all fields"], [aria-label="Collapse all fields"]').count(), 0, 'flat document in JSON');
+  const u = await fresh();
+  await u.locator('[role=radio][aria-label^="JSON"]').click();
+  const j = u.locator('.json-view .doc-card').first();
+  await j.hover();
+  await j.locator('[aria-label="Collapse all fields"]').click();
+  await waitFor(async () => !/city/.test(await j.innerText()), 'JSON collapsed');
+  await j.locator('[aria-label="Expand all fields"]').click();
+  await waitFor(async () => /city/.test(await j.innerText()), 'JSON expanded');
+  await u.locator('[role=radio][aria-label^="Table"]').click();
+});
+
+await run('text search: finds text in any field, and queries still work', async () => {
+  const f = await fresh();
+  const filter = f.locator('textarea[aria-label="Filter"]');
+  const rows = () => f.locator('.doc-table tbody tr');
+  const search = async (text) => {
+    await filter.fill(text);
+    await filter.press('Enter');
+  };
+  await myapp.collection('users').updateOne({ email: 'jules.leroy1@example.com' }, { $set: { bio: 'Développeur à Montréal', 'address.geo.note': 'hidden-treasure-here' } });
+
+  await filter.fill('bordeaux');
+  await waitFor(async () => /Search/.test(await f.locator('.query-row').first().innerText()), 'shows search mode');
+  expect(!(await f.locator('button', { hasText: 'Run' }).isDisabled()), 'text is not an error');
+  eq(await f.locator('.query-error').count(), 0, 'no error');
+  await filter.press('Enter');
+  await waitFor(async () => (await rows().count()) === 20, 'first page of matches');
+  // The city is inside the collapsed address object, so check the documents themselves.
+  const expected = await myapp.collection('users').find({ 'address.city': 'Bordeaux' }).limit(1).toArray();
+  expect((await f.locator('.doc-table tbody').innerText()).includes(expected[0]._id.toHexString()), 'the first Bordeaux user is listed');
+  await shot(page, '49-text-search');
+
+  // Deep in a nested object.
+  await search('hidden-treasure');
+  await waitFor(async () => (await rows().count()) === 1, 'nested match');
+  await waitFor(async () => /searched/.test(await f.locator('.exec-stats').innerText()), 'stats');
+  await waitFor(async () => /of 1\b/.test(await f.locator('.page-range').innerText()), 'exact total after a full scan');
+
+  // Case and accents don't matter, and all the words must appear, in any field.
+  await search('MONTREAL developpeur');
+  await waitFor(async () => (await rows().count()) === 1, 'accents');
+  await search('montreal nosuchword');
+  await waitFor(async () => /No documents contain/.test(await appText(f)), 'all words required');
+
+  // Other types: numbers, dates and ids.
+  await search('2024-01-01');
+  await waitFor(async () => (await rows().count()) > 0, 'date');
+  await search('65a00001');
+  await waitFor(async () => (await rows().count()) > 0, 'partial id');
+
+  // Matches are highlighted.
+  await search('jules');
+  await waitFor(async () => f.evaluate(() => (CSS.highlights.get('mv-search')?.size ?? 0) > 0), 'matches highlighted');
+
+  // A typo finds close matches, and says so.
+  await search('montrael');
+  await waitFor(async () => /close matches/.test(await appText(f)) && (await rows().count()) === 1, 'typo tolerance');
+  await shot(page, '50-close-matches');
+
+  // Paging continues the scan, with sort and projection.
+  await search('team');
+  await waitFor(async () => (await rows().count()) === 20, 'many matches');
+  await waitFor(async () => /of 20\+|of 21\+/.test(await f.locator('.page-range').innerText()), 'partial total');
+  await f.locator('[aria-label^="Next page"]').click();
+  await waitFor(async () => /21–40/.test(await f.locator('.page-range').innerText()), 'page 2');
+  await f.locator('[aria-label^="Previous page"]').click();
+  await waitFor(async () => /1–20/.test(await f.locator('.page-range').innerText()), 'back to page 1');
+  await f.locator('[aria-label="Sort, project and limit"]').click();
+  await f.locator('textarea[aria-label="Project"]').fill('{ plan: 1, _id: 0 }');
+  await f.locator('input[aria-label="Limit"]').fill('3');
+  await f.locator('input[aria-label="Limit"]').press('Enter');
+  await waitFor(async () => (await rows().count()) === 3, 'limit');
+  eq((await f.locator('.doc-table thead th .th-label').allInnerTexts()).join(','), 'plan', 'projection');
+
+  // Not applicable to a text search, and the tooltip says so.
+  expect(await f.locator('[aria-label="Explain this query"]').isDisabled(), 'explain disabled');
+
+  // Real queries behave as before, including their errors.
+  await f.locator('[aria-label="Reset query"]').click();
+  await filter.fill('{ plan: "team" }');
+  await filter.press('Enter');
+  await waitFor(async () => /Filter/.test(await f.locator('.query-row').first().innerText()) && /of 3\d\d/.test(await f.locator('.page-range').innerText()), 'query mode');
+  await filter.fill('plan: "team"');
+  await filter.press('Enter');
+  await waitFor(async () => /of 3\d\d/.test(await f.locator('.page-range').innerText()), 'bare query');
+  await filter.fill('{ plan: team }');
+  await waitFor(async () => /Unknown value 'team'/.test(await appText(f)), 'broken query is an error, not a search');
+});
+
+await run('text search on a large scan shows progress and can be cancelled', async () => {
+  await myapp.collection('big').deleteMany({});
+  const pad = 'lorem ipsum '.repeat(40);
+  for (let b = 0; b < 40; b++) await myapp.collection('big').insertMany(Array.from({ length: 1000 }, (_, i) => ({ n: b * 1000 + i, text: pad })));
+  await treeRow('myapp').click({ button: 'right' });
+  await menuClick('Refresh');
+  await treeRow('big').waitFor();
+  const f = await fresh('big');
+  const filter = f.locator('textarea[aria-label="Filter"]');
+  await filter.fill('nosuchtextanywhere');
+  await filter.press('Enter');
+  await waitFor(async () => /Searching:/.test(await appText(f)), 'progress', 8000);
+  await shot(page, '51-search-progress');
+  await waitFor(async () => (await f.locator('button', { hasText: 'Cancel' }).count()) === 1, 'cancel button', 4000);
+  await f.locator('button', { hasText: 'Cancel' }).click();
+  await waitFor(async () => /cancelled/i.test(await appText(f)) && !/Searching:/.test(await appText(f)), 'cancelled');
+  await myapp.collection('big').drop();
+  await treeRow('myapp').click({ button: 'right' });
+  await menuClick('Refresh');
+  await sleep(300);
+  await fresh();
+});
+
+await run('filter field: bracket autocompletion and matching', async () => {
+  const f = await fresh();
+  const filter = f.locator('textarea[aria-label="Filter"]');
+  await filter.click();
+  await filter.pressSequentially('{');
+  eq(await filter.inputValue(), '{}', 'curly');
+  await filter.pressSequentially(' a: [');
+  eq(await filter.inputValue(), '{ a: []}', 'square');
+  // The closing bracket types over the one that was added.
+  await filter.pressSequentially('1]');
+  eq(await filter.inputValue(), '{ a: [1]}', 'type over');
+  await filter.fill('');
+  // French and many other layouts type { and [ with Option or AltGr.
+  await filter.focus();
+  const typeWithOption = (key) => filter.evaluate((el, k) => {
+    const ev = new KeyboardEvent('keydown', { key: k, altKey: true, bubbles: true, cancelable: true });
+    el.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  }, key);
+  expect(await typeWithOption('{'), 'Option+{ is handled');
+  await waitFor(async () => (await filter.inputValue()) === '{}', 'curly with Option');
+  await filter.fill('');
+  await filter.focus();
+  await typeWithOption('[');
+  await waitFor(async () => (await filter.inputValue()) === '[]', 'square with Option');
+  // Backspace between a pair removes both.
+  await filter.press('Backspace');
+  eq(await filter.inputValue(), '', 'backspace removes the pair');
+
+  // Matching: the caret next to a bracket highlights its partner, in strings it doesn't count.
+  const text = '{ a: { b: [1, "}"] } }';
+  await filter.fill(text);
+  const caret = async (pos) => {
+    await filter.evaluate((el, p) => { el.focus(); el.setSelectionRange(p, p); document.dispatchEvent(new Event('selectionchange')); }, pos);
+    await sleep(80);
+    return f.evaluate(() => [...document.querySelectorAll('.code-input .bracket-match')].map((e) => e.textContent).join(''));
+  };
+  eq(await caret(0), '{}', 'outer pair');
+  await shot(page, '52-bracket-match');
+  eq(await caret(5), '{}', 'inner pair');
+  eq(await caret(10), '[]', 'array pair');
+  eq(await caret(3), '', 'no bracket near the caret');
+  const pos = text.lastIndexOf('}') + 1;
+  eq(await caret(pos), '{}', 'after the closing bracket');
+  const spans = await f.locator('.code-layer .bracket-match').evaluateAll((els) => els.map((e) => e.previousSibling?.textContent ?? ''));
+  eq(spans.length, 2, 'exactly two highlighted');
+  await filter.fill('{ a: [1 }');
+  await filter.evaluate((el) => { el.focus(); el.setSelectionRange(0, 0); document.dispatchEvent(new Event('selectionchange')); });
+  await sleep(80);
+  await f.locator('.code-layer .bracket-unmatched').waitFor();
+  // Plain text search isn't code, so nothing is colored.
+  await filter.fill('hello (world');
+  eq(await f.locator('.code-layer [class*=tok-]').count(), 0, 'plain text');
+});
+
+await run('inline edit: double-click, Enter keeps the edit, Update saves it', async () => {
+  const f = await fresh();
+  const coll = myapp.collection('users');
+  const row = f.locator('.doc-table tbody tr').nth(4);
+  const id = (await coll.find().sort({ _id: 1 }).skip(4).limit(1).toArray())[0]._id;
+  const before = await coll.findOne({ _id: id });
+  const cell = async (name) => row.locator('td').nth(await colIndex(f, name));
+  const editor = f.locator('.inline-editor textarea');
+
+  // Double-click edits in place and doesn't open a tab.
+  await (await cell('name')).dblclick();
+  await editor.waitFor();
+  eq(await page.locator('.tab', { hasText: '.mongodoc' }).count(), 0, 'no new tab');
+  eq(await editor.evaluate((e) => document.activeElement === e), true, 'editor focused');
+  await shot(page, '53-inline-editing');
+  await editor.fill('"Renamed Person"');
+  await editor.press('Enter');
+  // Enter only stages the edit.
+  await row.locator('.staged').waitFor();
+  eq((await coll.findOne({ _id: id })).name, before.name, 'not written yet');
+  expect(/1 unsaved edit/.test(await appText(f)), 'toolbar shows it');
+  const update = row.locator('button', { hasText: 'Update' });
+  const cancel = row.locator('button', { hasText: 'Cancel' });
+  await update.waitFor();
+  await cancel.waitFor();
+  await shot(page, '54-inline-staged');
+
+  // Cancel throws it away.
+  await cancel.click();
+  await waitFor(async () => (await row.locator('.staged').count()) === 0 && (await update.count()) === 0, 'cancelled');
+  eq((await coll.findOne({ _id: id })).name, before.name, 'still unchanged');
+  expect((await (await cell('name')).innerText()).includes(before.name), 'original value is back');
+
+  // Esc in the editor leaves everything alone.
+  await (await cell('name')).dblclick();
+  await editor.fill('"Abandoned"');
+  await editor.press('Escape');
+  await waitFor(async () => (await editor.count()) === 0, 'editor closed');
+  eq(await row.locator('.staged').count(), 0, 'nothing staged');
+
+  // Several fields, saved together, keeping types. Plain words work in a text field.
+  await (await cell('name')).dblclick();
+  await editor.fill('Plain Words');
+  await editor.press('Enter');
+  await (await cell('age')).dblclick();
+  await editor.fill('99');
+  await editor.press('Enter');
+  await (await cell('balance')).dblclick();
+  await editor.fill('12.5');
+  await editor.press('Enter');
+  expect(/3 unsaved edits/.test(await appText(f)), 'three edits');
+  eq((await coll.findOne({ _id: id })).age, before.age, 'still not written');
+  await row.locator('button', { hasText: 'Update' }).click();
+  await waitFor(async () => (await coll.findOne({ _id: id })).age === 99, 'written');
+  const saved = await coll.findOne({ _id: id });
+  eq(saved.name, 'Plain Words', 'string');
+  eq(saved.balance, 12.5, 'double');
+  eq(saved.email, before.email, 'other fields untouched');
+  const types = await coll.aggregate([{ $match: { _id: id } }, { $project: { a: { $type: '$age' }, b: { $type: '$balance' } } }]).next();
+  eq(types.a, 'int', 'int type');
+  eq(types.b, 'double', 'double type');
+  await waitFor(async () => (await row.locator('.staged').count()) === 0 && /Plain Words/.test(await row.innerText()), 'row refreshed');
+
+  // A bad value in a typed field is refused, and the editor stays open.
+  await (await cell('age')).dblclick();
+  await editor.fill('not a number');
+  await editor.press('Enter');
+  await f.locator('.inline-editor .query-error').waitFor();
+  await editor.press('Escape');
+
+  // _id can't be edited.
+  await (await cell('_id')).dblclick();
+  await waitFor(async () => /cannot be changed/.test(await appText(f)), '_id message');
+  eq(await editor.count(), 0, 'no editor for _id');
+
+  // Nested fields in the Tree and JSON views.
+  await f.locator('[role=radio][aria-label^="Tree"]').click();
+  const card = f.locator('.tree-view .doc-card').nth(4);
+  await card.locator('.t-row', { hasText: 'address' }).click();
+  await card.locator('.t-row', { hasText: 'city' }).dblclick();
+  await editor.fill('"Nantes Nord"');
+  await editor.press('Enter');
+  await card.locator('.staged').waitFor();
+  await shot(page, '55-inline-tree');
+  await card.locator('button', { hasText: 'Update' }).click();
+  await waitFor(async () => (await coll.findOne({ _id: id })).address.city === 'Nantes Nord', 'nested update');
+
+  await f.locator('[role=radio][aria-label^="JSON"]').click();
+  const json = f.locator('.json-view .doc-card').nth(4);
+  await json.locator('.j-line', { hasText: 'plan' }).first().dblclick();
+  await editor.fill('"edited-plan"');
+  await editor.press('Enter');
+  await json.locator('.staged').waitFor();
+  await shot(page, '56-inline-json');
+  await json.locator('button', { hasText: 'Update' }).click();
+  await waitFor(async () => (await coll.findOne({ _id: id })).plan === 'edited-plan', 'JSON update');
+  await f.locator('[role=radio][aria-label^="Table"]').click();
+
+  // Clicking away keeps a valid edit too.
+  await (await cell('plan')).dblclick();
+  await editor.fill('"via-blur"');
+  await f.locator('.topbar').click();
+  await row.locator('.staged').waitFor();
+  await row.locator('button', { hasText: 'Cancel' }).click();
+
+  // The hover edit button still opens the full editor in a tab.
+  await row.hover();
+  await row.locator('[aria-label="Edit document in a tab"]').click();
+  await page.locator('.tab.active', { hasText: '.mongodoc' }).waitFor();
+});
+
+await run('inline edit: warns when the field changed in the database', async () => {
+  const f = await fresh();
+  const coll = myapp.collection('users');
+  const row = f.locator('.doc-table tbody tr').nth(7);
+  const id = (await coll.find().sort({ _id: 1 }).skip(7).limit(1).toArray())[0]._id;
+  const cell = row.locator('td').nth(await colIndex(f, 'plan'));
+  await cell.dblclick();
+  const editor = f.locator('.inline-editor textarea');
+  await editor.fill('"mine"');
+  await editor.press('Enter');
+  await coll.updateOne({ _id: id }, { $set: { plan: 'theirs' } });
+  await row.locator('button', { hasText: 'Update' }).click();
+  await page.locator('.monaco-dialog-box', { hasText: 'changed in the database' }).waitFor();
+  await shot(page, '57-inline-conflict');
+  await modalButton('Cancel');
+  eq((await coll.findOne({ _id: id })).plan, 'theirs', 'kept the other change');
+  await row.locator('.staged').waitFor();
+  await row.locator('button', { hasText: 'Update' }).click();
+  await modalButton('Overwrite');
+  await waitFor(async () => (await coll.findOne({ _id: id })).plan === 'mine', 'overwritten');
+});
+
+await run('inline edit: unavailable on read-only views, double-click opens to read', async () => {
+  const f = await fresh('active_users');
+  await f.locator('.doc-table tbody tr').first().locator('td').nth(1).dblclick();
+  await page.locator('.tab.active', { hasText: '.mongodoc' }).waitFor();
+  eq(await f.locator('.inline-editor').count(), 0, 'no inline editor');
 });
 
 await run('AI search fills the query bar and waits for Run', async () => {

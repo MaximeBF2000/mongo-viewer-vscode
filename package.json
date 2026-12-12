@@ -2,7 +2,7 @@
   "name": "mongo-viewer",
   "displayName": "Mongo Viewer",
   "description": "A fast, native MongoDB explorer for VS Code: browse, query, edit and debug your data without leaving the editor.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "engines": {
     "vscode": "^1.101.0"
@@ -831,6 +831,12 @@
           "default": 3000,
           "minimum": 100,
           "description": "Time limit for filtered counts. Counts that exceed it are skipped rather than blocking the viewer."
+        },
+        "mongoViewer.textSearchTimeoutMs": {
+          "type": "number",
+          "default": 120000,
+          "minimum": 1000,
+          "description": "A text search in the filter box stops scanning after this time and shows what it found."
         },
         "mongoViewer.connectTimeoutMs": {
           "type": "number",

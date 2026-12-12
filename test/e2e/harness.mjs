@@ -1,7 +1,7 @@
 // Drives the real VS Code UI in headless Chromium through `code serve-web`.
 // Nothing opens on screen, and the user's own VS Code profile isn't touched.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright';
 
@@ -39,10 +39,11 @@ export async function startVSCode({ port = 8765, workspace, dataDir, colorTheme 
   if (!bin) throw new Error('Could not get the VS Code server.');
   // Load the working copy as if installed, in a profile only this test uses.
   const extDir = join(dataDir, 'extensions');
-  mkdirSync(extDir, { recursive: true });
-  const link = join(extDir, 'maximebf.mongo-viewer-0.1.0');
+  // Removes the link from any earlier run, never what it points to.
+  resetDir(extDir);
+  const { version } = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+  const link = join(extDir, `maximebf.mongo-viewer-${version}`);
   // MV_E2E_EXTENSION tests a packaged build instead of the working copy.
-  rmSync(link, { recursive: true, force: true });
   symlinkSync(process.env.MV_E2E_EXTENSION || ROOT, link);
   const server = spawn(bin, [
     '--without-connection-token', '--accept-server-license-terms', '--disable-workspace-trust', '--disable-telemetry',

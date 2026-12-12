@@ -4,12 +4,14 @@ import type { Collection, Document } from 'mongodb';
 import { confirmDestructive, confirmWrite, type ConnectionManager } from './connections';
 import { postEvent, renderHtml, serveRpc, webviewOptions, type Handlers } from './webview';
 import * as ops from '../core/operations';
-import { decodeId, FIDELITY_READ } from '../core/bsonCodec';
+import { decodeId, docToWire, FIDELITY_READ } from '../core/bsonCodec';
 import { exportCsv, exportJson } from '../core/transfer';
+import { searchStream, TextSearch } from '../core/textSearch';
+import { classifyFilter, parseSearchTerms } from '../shared/textSearch';
 import { generateQuery, listModels, type AiConfig } from '../core/ai';
 import { flattenSchema } from '../core/schema';
 import type {
-  AggregationStage, CollectionApi, CollectionEvent, CollectionInit, CollectionTab, ExportScope, QueryInput, SavedQuery,
+  AggregationStage, CollectionApi, CollectionEvent, CollectionInit, CollectionTab, ExportScope, FindRequest, FindResult, QueryInput, SavedQuery,
 } from '../shared/protocol';
 import type { CollectionRef, ExplorerProvider } from './tree';
 import type { DocumentFs } from './docFs';
@@ -116,6 +118,7 @@ export class CollectionPanels {
 
 class CollectionPanel {
   private running = new Map<string, AbortController>();
+  private search?: { key: string; session: TextSearch };
   private rpc: vscode.Disposable;
 
   constructor(
@@ -134,6 +137,7 @@ class CollectionPanel {
     panel.onDidDispose(() => {
       this.rpc.dispose();
       for (const c of this.running.values()) c.abort();
+      void this.search?.session.close();
     });
   }
 
@@ -224,6 +228,7 @@ class CollectionPanel {
       find: async (req) => {
         const signal = this.abortable(req.requestId);
         try {
+          if (classifyFilter(req.filter) === 'text') return await this.textSearchPage(req, signal);
           return await ops.findPage(await this.coll(), req, { timeoutMs: queryTimeout(), signal });
         } finally {
           this.running.delete(req.requestId);
@@ -331,6 +336,25 @@ class CollectionPanel {
         if (!(await this.guard(`update the field ${path.join('.')}`))) throw new Error('Cancelled');
         await ops.updateField(await this.coll(), id, path, value);
         this.afterWrite(id);
+      },
+
+      updateFields: async ({ id, sets }) => {
+        const names = sets.map((s) => s.path.join('.')).join(', ');
+        if (!(await this.guard(`update ${names}`))) return false;
+        const coll = await this.coll();
+        let res = await ops.updateFields(coll, id, sets);
+        if (res === 'conflict') {
+          const choice = await vscode.window.showWarningMessage(
+            'This document changed in the database after it was loaded.',
+            { modal: true, detail: `Updating now would overwrite the newer value of: ${names}` },
+            'Overwrite',
+          );
+          if (choice !== 'Overwrite') return false;
+          res = await ops.updateFields(coll, id, sets, { force: true });
+        }
+        if (res === 'gone') throw new Error('This document no longer exists.');
+        this.afterWrite(id);
+        return true;
       },
 
       removeField: async ({ id, path }) => {
@@ -457,6 +481,54 @@ class CollectionPanel {
     };
   }
 
+  /** Text search: continues the current scan when paging, and starts over otherwise. */
+  private async textSearchPage(req: FindRequest, signal: AbortSignal): Promise<FindResult> {
+    const coll = await this.coll();
+    const parsed = ops.parseQuery({ sort: req.sort, project: req.project, limit: req.limit });
+    const terms = parseSearchTerms(req.filter);
+    const key = JSON.stringify([req.filter, req.sort, req.project, req.limit]);
+    if (!this.search || this.search.key !== key || req.fresh) {
+      void this.search?.session.close();
+      this.search = {
+        key,
+        session: new TextSearch(coll, { terms, sort: parsed.sort as Document | undefined, projection: parsed.projection, limit: parsed.limit }),
+      };
+    }
+    const current = this.search;
+    const total = this.ref.type === 'collection' ? await coll.estimatedDocumentCount({ maxTimeMS: 2000 }).catch(() => null) : null;
+    const start = performance.now();
+    const hasProjection = ops.hasValue(parsed.projection);
+    try {
+      const res = await current.session.getPage({
+        page: req.page,
+        pageSize: req.pageSize,
+        signal,
+        timeoutMs: cfg().get('textSearchTimeoutMs', 120000),
+        onProgress: (p) => this.post({
+          name: 'searchProgress',
+          requestId: req.requestId,
+          scanned: p.scanned,
+          matched: p.matched,
+          total,
+          // Requested fields are fetched at the end, so partial results would show too much.
+          docs: hasProjection ? [] : p.newDocs.map(docToWire),
+        }),
+      });
+      return {
+        docs: res.docs.map(docToWire),
+        hasMore: res.hasMore,
+        ms: Math.round(performance.now() - start),
+        page: req.page,
+        pageSize: req.pageSize,
+        search: { terms, scanned: res.scanned, matched: res.matched, done: res.done, timedOut: res.timedOut, near: res.near },
+      };
+    } catch (err) {
+      // A cancelled scan can't continue, so the next request starts a new one.
+      if (this.search === current) this.search = undefined;
+      throw err;
+    }
+  }
+
   private afterWrite(editedId?: string): void {
     this.post({ name: 'refresh' });
     this.deps.docs.notifyDocumentChanged(this.ref, editedId);
@@ -489,10 +561,19 @@ class CollectionPanel {
     });
     if (!target) return;
 
-    let filter: Document;
+    let filter: Document = {};
     let options: Document = { ...FIDELITY_READ };
+    let source: AsyncIterable<Document> | undefined;
     if (scope.kind === 'selected') {
       filter = ops.idsToFilter(scope.ids);
+    } else if (scope.kind === 'query' && classifyFilter(scope.query.filter) === 'text') {
+      const q = ops.parseQuery({ sort: scope.query.sort, project: scope.query.project, limit: scope.query.limit });
+      source = searchStream(coll, { terms: parseSearchTerms(scope.query.filter), sort: q.sort as Document | undefined, projection: q.projection, limit: q.limit });
+    } else if (scope.kind === 'page' && classifyFilter(scope.query.filter) === 'text') {
+      const q = ops.parseQuery({ sort: scope.query.sort, project: scope.query.project, limit: scope.query.limit });
+      const page = await new TextSearch(coll, { terms: parseSearchTerms(scope.query.filter), sort: q.sort as Document | undefined, projection: q.projection, limit: q.limit })
+        .getPage({ page: scope.page, pageSize: scope.pageSize });
+      source = (async function* () { yield* page.docs; })();
     } else {
       const q = ops.parseQuery(scope.query);
       filter = q.filter;
@@ -506,7 +587,7 @@ class CollectionPanel {
     }
     const exporter = chosen === 'json' ? exportJson : exportCsv;
     const n = await runWithProgress(`Exporting ${this.ref.collection}`, (progress, signal) =>
-      exporter(coll.find(filter, options), target.fsPath, { signal, onProgress: (d) => progress(`${d.toLocaleString()} documents`) }));
+      exporter(source ?? coll.find(filter, options), target.fsPath, { signal, onProgress: (d) => progress(`${d.toLocaleString()} documents`) }));
     if (n === undefined) return;
     const open = await vscode.window.showInformationMessage(`Exported ${n.toLocaleString()} documents to ${safeFileName(target.fsPath)}.`, 'Open File');
     if (open) await vscode.commands.executeCommand('vscode.open', target);

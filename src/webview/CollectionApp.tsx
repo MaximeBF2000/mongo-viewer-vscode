@@ -2,10 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { client, getState, onEvent, patchState, RpcFailure } from './rpc';
 import { Button, Dialog, formatCompact, formatNumber, Icon, IconButton, MenuHost, newRequestId, openMenu, type MenuItem } from './ui';
 import { CodeInput, type FieldSuggestion } from './CodeInput';
-import { columnsOf, DocsView, ViewSwitch, type DocActions, type ViewMode } from './DocViews';
+import { columnsOf, DocsView, EditContext, pathKey, ViewSwitch, type DocActions, type EditApi, type StagedField, type ViewMode } from './DocViews';
 import { AggregationTab, ExplainPanel, IndexesTab, SchemaTab, StatsTab } from './Tabs';
 import { collectPaths, scalarToShell, wireToShell, type Wire, type WireDoc } from '../shared/wire';
-import { parseDocumentText, validateDocumentText } from '../shared/shell';
+import { parseDocumentText, parseShell, validateDocumentText } from '../shared/shell';
+import { classifyFilter, foldText, parseSearchTerms } from '../shared/textSearch';
 import type {
   AiResult, CollectionApi, CollectionEvent, CollectionInit, CollectionTab, CountResult, ExplainSummary, FindResult, QueryInput, RpcError, SavedQuery,
 } from '../shared/protocol';
@@ -53,6 +54,59 @@ function localError(text: string, field: string): string | null {
   return `${field}: ${err.message}${where}`;
 }
 
+/** Marks every match of the search terms in the results, using the CSS Highlight API. */
+function useSearchHighlight(terms: string[] | undefined, container: { current: HTMLElement | null }): void {
+  useEffect(() => {
+    const highlights = (CSS as unknown as { highlights?: Map<string, unknown> }).highlights;
+    const HighlightClass = (window as unknown as { Highlight?: new (...r: Range[]) => unknown }).Highlight;
+    if (!highlights || !HighlightClass) return;
+    const el = container.current;
+    if (!terms?.length || !el) {
+      highlights.delete('mv-search');
+      return;
+    }
+    const paint = () => {
+      const ranges: Range[] = [];
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node && ranges.length < 5000; node = walker.nextNode()) {
+        const raw = node.nodeValue ?? '';
+        if (!raw.trim() || (node.parentElement?.closest('.row-actions, .inline-editor, thead'))) continue;
+        // Fold one character at a time, so positions still line up with the original text.
+        const map: number[] = [];
+        let folded = '';
+        for (let i = 0; i < raw.length; i++) {
+          const f = foldText(raw[i]);
+          for (let j = 0; j < f.length; j++) map.push(i);
+          folded += f;
+        }
+        map.push(raw.length);
+        for (const term of terms) {
+          for (let at = folded.indexOf(term); at >= 0; at = folded.indexOf(term, at + term.length)) {
+            const range = new Range();
+            range.setStart(node, map[at]);
+            range.setEnd(node, map[at + term.length - 1] + 1);
+            ranges.push(range);
+          }
+        }
+      }
+      highlights.set('mv-search', new HighlightClass(...ranges));
+    };
+    paint();
+    // Expanding a field or switching views adds new text.
+    let pending = 0;
+    const observer = new MutationObserver(() => {
+      window.clearTimeout(pending);
+      pending = window.setTimeout(paint, 60);
+    });
+    observer.observe(el, { childList: true, subtree: true, characterData: true });
+    return () => {
+      observer.disconnect();
+      window.clearTimeout(pending);
+      highlights.delete('mv-search');
+    };
+  }, [terms?.join('\0')]);
+}
+
 const ENV_LABEL: Record<string, string> = { production: 'PRODUCTION', staging: 'Staging', development: 'Dev', local: 'Local' };
 
 export function CollectionApp() {
@@ -93,6 +147,11 @@ function Viewer({ init }: { init: CollectionInit }) {
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [aiOpen, setAiOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [staged, setStaged] = useState<Record<string, Record<string, StagedField>>>({});
+  const [editing, setEditing] = useState<{ docId: string; path: string[]; initial: string; original?: string; wasString: boolean } | null>(null);
+  const [savingDocs, setSavingDocs] = useState<Set<string>>(new Set());
+  const [progress, setProgress] = useState<{ scanned: number; matched: number; total: number | null } | null>(null);
+  const resultsRef = useRef<HTMLElement>(null);
 
   const running = useRef<string | null>(null);
   const fieldsRequested = useRef(false);
@@ -113,13 +172,15 @@ function Viewer({ init }: { init: CollectionInit }) {
     toastTimer.current = window.setTimeout(() => setToast(null), 2500);
   }, []);
 
-  const filterError = localError(query.filter.trim().match(/^["']?[0-9a-fA-F]{24}["']?$/) ? '' : query.filter, 'Filter');
+  const filterKind = classifyFilter(query.filter);
+  const isTextSearch = filterKind === 'text';
+  const filterError = filterKind === 'query' ? localError(query.filter, 'Filter') : null;
   const sortError = localError(query.sort, 'Sort');
   const projectError = localError(query.project, 'Project');
   const limitError = query.limit.trim() && !/^\d+$/.test(query.limit.trim()) ? 'Limit: must be a whole number.' : null;
   const inputError = filterError ?? sortError ?? projectError ?? limitError;
 
-  const run = useCallback(async (q: QueryInput, page: number, size: number, opts: { record?: boolean; keepCount?: boolean } = {}) => {
+  const run = useCallback(async (q: QueryInput, page: number, size: number, opts: { record?: boolean; keepCount?: boolean; fresh?: boolean } = {}) => {
     const requestId = newRequestId();
     if (running.current) void api('cancel', { requestId: running.current });
     running.current = requestId;
@@ -127,10 +188,12 @@ function Viewer({ init }: { init: CollectionInit }) {
     setSlow(false);
     setError(null);
     setExplain(null);
+    setProgress(null);
+    pageRef.current = { page, size };
     const slowTimer = window.setTimeout(() => setSlow(true), 400);
     const normalized = { ...q, filter: normalizeFilter(q.filter) };
     try {
-      const res = await api('find', { ...normalized, requestId, page, pageSize: size });
+      const res = await api('find', { ...normalized, requestId, page, pageSize: size, fresh: opts.fresh });
       if (running.current !== requestId) return;
       setResult(res);
       setApplied(normalized);
@@ -138,7 +201,10 @@ function Viewer({ init }: { init: CollectionInit }) {
       setSelected(new Set());
       if (normalized.filter !== q.filter) setQuery(normalized);
       if (opts.record && (q.filter || q.sort || q.project || q.limit)) void api('recordHistory', normalized);
-      if (!opts.keepCount) {
+      if (res.search) {
+        // A search knows its total only once it has scanned everything.
+        setCount(res.search.done ? { count: res.search.matched, exact: !res.search.near } : null);
+      } else if (!opts.keepCount || classifyFilter(q.filter) === 'text') {
         setCount(null);
         api('count', { filter: normalized.filter })
           .then((c) => { if (running.current === requestId || !running.current) setCount(c); })
@@ -168,14 +234,14 @@ function Viewer({ init }: { init: CollectionInit }) {
 
   const execute = useCallback(() => {
     setQuery((q) => {
-      void run(q, 0, pageSize, { record: true });
+      void run(q, 0, pageSize, { record: true, fresh: true });
       return q;
     });
   }, [run, pageSize]);
 
   const refresh = useCallback(() => {
-    if (applied) void run(applied, result?.page ?? 0, pageSize);
-    else void run(query, 0, pageSize);
+    if (applied) void run(applied, result?.page ?? 0, pageSize, { fresh: true });
+    else void run(query, 0, pageSize, { fresh: true });
   }, [applied, result, pageSize, query, run]);
 
   const firstRun = useRef(false);
@@ -187,11 +253,29 @@ function Viewer({ init }: { init: CollectionInit }) {
     void run(query, 0, pageSize);
   }, [tab]);
 
+  const pageRef = useRef({ page: 0, size: pageSize });
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
   useEffect(() => onEvent<CollectionEvent>((event) => {
     if (event.name === 'refresh') refreshRef.current();
     else if (event.name === 'setTab') setTab(event.tab);
+    else if (event.name === 'searchProgress' && event.requestId === running.current) {
+      setProgress({ scanned: event.scanned, matched: event.matched, total: event.total });
+      // Show matches as they're found, instead of waiting for the whole page.
+      if (event.docs.length) {
+        setResult((prev) => {
+          const base = prev?.search?.scanned === -1 ? prev.docs : [];
+          return {
+            docs: [...base, ...event.docs],
+            hasMore: false,
+            ms: 0,
+            page: pageRef.current.page,
+            pageSize: pageRef.current.size,
+            search: { terms: [], scanned: -1, matched: event.matched, done: false, timedOut: false, near: false },
+          };
+        });
+      }
+    }
   }), []);
 
   const needFields = useCallback(() => {
@@ -220,7 +304,7 @@ function Viewer({ init }: { init: CollectionInit }) {
     const q = { ...query, sort: sortText(next) };
     setQuery(q);
     if (q.sort) setOptionsOpen(true);
-    void run(q, 0, pageSize, { keepCount: true });
+    void run(q, 0, pageSize, { keepCount: true, fresh: true });
   };
 
   const toggleSelect = (id: string, range: boolean) => {
@@ -272,9 +356,6 @@ function Viewer({ init }: { init: CollectionInit }) {
       onDelete: (doc: WireDoc) => {
         if (doc.id) void api('deleteDocuments', { ids: [doc.id] }).then((n) => { if (n) showToast('Document deleted'); }).catch(reportError);
       },
-      onEditField: (doc: WireDoc, path: string[], value: Wire) => {
-        if (doc.id) setDialog({ kind: 'editField', doc, path, text: wireToShell(value, true) });
-      },
       onAddField: (doc: WireDoc, parent: string[]) => {
         if (doc.id) setDialog({ kind: 'addField', doc, parent, name: '', text: '' });
       },
@@ -283,6 +364,122 @@ function Viewer({ init }: { init: CollectionInit }) {
       },
     } : {}),
   };
+
+  const removeStaged = (docId: string, key: string) => setStaged((prev) => {
+    const fields = { ...prev[docId] };
+    delete fields[key];
+    const next = { ...prev };
+    if (Object.keys(fields).length) next[docId] = fields;
+    else delete next[docId];
+    return next;
+  });
+
+  const editApi: EditApi | null = init.canWrite ? {
+    start: (doc, path, value) => {
+      if (!doc.id) return;
+      if (path[0] === '_id') {
+        showToast('The _id of a document cannot be changed.');
+        return;
+      }
+      const bad = path.find((seg) => seg.includes('.') || seg.startsWith('$'));
+      if (bad) {
+        showToast(`"${bad}" can't be edited in place. Use the edit button to open the document.`);
+        return;
+      }
+      const existing = staged[doc.id]?.[pathKey(path)];
+      const original = value ? wireToShell(value, true) : undefined;
+      setEditing({
+        docId: doc.id,
+        path,
+        initial: existing?.text ?? original ?? '',
+        original: existing ? existing.original : original,
+        wasString: !value || value.t === 'str',
+      });
+    },
+    editingInitial: (docId, path) => (editing && editing.docId === docId && pathKey(editing.path) === pathKey(path) ? editing.initial : undefined),
+    commit: (rawText) => {
+      if (!editing) return null;
+      const key = pathKey(editing.path);
+      let text = rawText.trim();
+      if (!text) {
+        if (editing.original === undefined) {
+          removeStaged(editing.docId, key);
+          setEditing(null);
+          return null;
+        }
+        if (text === editing.initial.trim()) {
+          setEditing(null);
+          return null;
+        }
+        return 'Enter a value. For an empty string, type "".';
+      }
+      if (text === editing.initial.trim() && !staged[editing.docId]?.[key]) {
+        setEditing(null);
+        return null;
+      }
+      try {
+        parseShell(text);
+      } catch (err) {
+        // In a text field, plain words clearly mean a string, so the quotes are optional.
+        if (!editing.wasString) return (err as Error).message;
+        text = JSON.stringify(rawText.trim());
+      }
+      if (text === editing.original) removeStaged(editing.docId, key);
+      else {
+        setStaged((prev) => ({
+          ...prev,
+          [editing.docId]: { ...prev[editing.docId], [key]: { path: editing.path, text, original: editing.original } },
+        }));
+      }
+      setEditing(null);
+      return null;
+    },
+    cancelEdit: () => setEditing(null),
+    staged: (docId, path) => staged[docId]?.[pathKey(path)],
+    dirtyCount: (docId) => Object.keys(staged[docId] ?? {}).length,
+    saving: (docId) => savingDocs.has(docId),
+    discard: (docId) => {
+      setStaged((prev) => {
+        const next = { ...prev };
+        delete next[docId];
+        return next;
+      });
+      if (editing?.docId === docId) setEditing(null);
+    },
+    update: (docId) => void saveDoc(docId),
+  } : null;
+
+  const saveDoc = async (docId: string): Promise<boolean> => {
+    const fields = Object.values(staged[docId] ?? {});
+    if (!fields.length || savingDocs.has(docId)) return false;
+    setSavingDocs((s) => new Set(s).add(docId));
+    setError(null);
+    try {
+      const ok = await api('updateFields', { id: docId, sets: fields.map((f) => ({ path: f.path, value: f.text, expected: f.original })) });
+      if (!ok) return false;
+      setStaged((prev) => {
+        const next = { ...prev };
+        delete next[docId];
+        return next;
+      });
+      showToast('Document updated');
+      return true;
+    } catch (e) {
+      reportError(e);
+      return false;
+    } finally {
+      setSavingDocs((s) => {
+        const n = new Set(s);
+        n.delete(docId);
+        return n;
+      });
+    }
+  };
+
+  const stagedDocIds = Object.keys(staged);
+  const stagedFieldCount = stagedDocIds.reduce((n, id) => n + Object.keys(staged[id]).length, 0);
+
+  useSearchHighlight(result?.search && !result.search.near && result.search.terms.length ? result.search.terms : applied && classifyFilter(applied.filter) === 'text' ? parseSearchTerms(applied.filter) : undefined, resultsRef);
 
   // Keyboard shortcuts when focus isn't in a text field.
   useEffect(() => {
@@ -432,14 +629,17 @@ function Viewer({ init }: { init: CollectionInit }) {
           )}
           <div class="query-row">
             {init.aiEnabled && <IconButton icon="sparkle" title="Describe what you're looking for in plain language" active={aiOpen} onClick={() => setAiOpen(!aiOpen)} />}
-            <span class="field-label">Filter</span>
+            {isTextSearch
+              ? <span class="field-label search-mode" title="Searching for this text in every field. Start with { to write a MongoDB query."><Icon name="search" /> Search</span>
+              : <span class="field-label">Filter</span>}
             <div class="grow" ref={filterRef}>
               <CodeInput
                 label="Filter"
                 value={query.filter}
                 onChange={(filter) => update({ filter })}
                 onSubmit={execute}
-                placeholder='{ status: "active", age: { $gte: 18 } } or paste an _id'
+                placeholder='Search any text, or write a query: { status: "active", age: { $gte: 18 } }'
+                plainText={isTextSearch}
                 mode="filter"
                 fields={fields}
                 onNeedFields={needFields}
@@ -449,9 +649,9 @@ function Viewer({ init }: { init: CollectionInit }) {
             {loading && slow
               ? <Button onClick={() => { if (running.current) void api('cancel', { requestId: running.current }); }} title="Cancel this query"><Icon name="debug-stop" /> Cancel</Button>
               : <Button primary onClick={execute} disabled={!!inputError} title="Run query (Enter)"><Icon name="play" /> Run</Button>}
-            <IconButton icon="clear-all" title="Reset query" onClick={() => applyQuery(EMPTY)} disabled={!query.filter && !query.sort && !query.project && !query.limit} />
-            <IconButton icon="history" title="Recent and saved queries" onClick={openHistory} />
-            <IconButton icon="star-empty" title="Save this query" onClick={() => void api('saveQuery', query).then((s) => { if (s) showToast(`Saved "${s.name}"`); })} disabled={!query.filter && !query.sort && !query.project} />
+            <IconButton icon="clear-all" title="Clear the filter, sort, project and limit" aria-label="Reset query" onClick={() => applyQuery(EMPTY)} disabled={!query.filter && !query.sort && !query.project && !query.limit} />
+            <IconButton icon="history" title="Recent and saved queries" aria-label="Recent and saved queries" onClick={openHistory} />
+            <IconButton icon="star-empty" title="Save this query with a name" aria-label="Save this query" onClick={() => void api('saveQuery', query).then((s) => { if (s) showToast(`Saved "${s.name}"`); })} disabled={!query.filter && !query.sort && !query.project} />
             <IconButton icon={optionsOpen ? 'chevron-up' : 'settings'} title="Sort, project and limit" active={optionsOpen || !!(query.sort || query.project || query.limit)} onClick={() => setOptionsOpen(!optionsOpen)} />
           </div>
           {optionsOpen && (
@@ -477,13 +677,13 @@ function Viewer({ init }: { init: CollectionInit }) {
 
         <div class="toolbar">
           <ViewSwitch view={view} onChange={setView} />
-          {view === 'table' && <IconButton icon="eye" title="Choose columns" onClick={columnMenu} disabled={!allColumns.length} />}
+          {view === 'table' && <IconButton icon="eye" title="Choose which columns to show" aria-label="Choose columns" onClick={columnMenu} disabled={!allColumns.length} />}
           <span class="toolbar-sep" />
           {init.canWrite && <IconButton icon="add" label="Insert" title="Insert a document" onClick={() => void api('insertDocument').catch(reportError)} />}
-          {init.canWrite && <IconButton icon="cloud-upload" title="Import documents from a JSON file" onClick={() => void api('importDocs').catch(reportError)} />}
-          <IconButton icon="cloud-download" title="Export or copy results" onClick={exportMenu} />
-          <IconButton icon="dashboard" title="Explain this query" onClick={() => void doExplain()} disabled={explaining || !!inputError} />
-          <IconButton icon="notebook" title="Open this query in a playground" onClick={() => void api('toPlayground', currentQuery).catch(reportError)} />
+          {init.canWrite && <IconButton icon="cloud-upload" title="Import documents from a JSON file" aria-label="Import documents from a JSON file" onClick={() => void api('importDocs').catch(reportError)} />}
+          <IconButton icon="cloud-download" title="Export or copy results as JSON or CSV" aria-label="Export or copy results" onClick={exportMenu} />
+          <IconButton icon="dashboard" title={isTextSearch ? 'Explain this query (not available for text searches, which scan the collection)' : 'Explain this query: show the plan, indexes used and how to speed it up'} aria-label="Explain this query" onClick={() => void doExplain()} disabled={explaining || !!inputError || isTextSearch} />
+          <IconButton icon="notebook" title={isTextSearch ? 'Open this query in a playground (not available for text searches)' : 'Open this query in a playground'} aria-label="Open this query in a playground" onClick={() => void api('toPlayground', currentQuery).catch(reportError)} disabled={classifyFilter(currentQuery.filter) === 'text'} />
           {selected.size > 0 && (
             <div class="selection" role="status">
               <span>{selected.size} selected</span>
@@ -492,9 +692,16 @@ function Viewer({ init }: { init: CollectionInit }) {
               <IconButton icon="close" title="Clear selection" onClick={() => setSelected(new Set())} />
             </div>
           )}
+          {stagedFieldCount > 0 && (
+            <div class="pending-edits" role="status">
+              <span>{stagedFieldCount} unsaved edit{stagedFieldCount === 1 ? '' : 's'}{stagedDocIds.length > 1 ? ` in ${stagedDocIds.length} documents` : ''}</span>
+              <Button small primary title="Save all edited fields to the database" onClick={() => { for (const id of stagedDocIds) void saveDoc(id); }}>Update All</Button>
+              <Button small title="Discard all edits" onClick={() => { setStaged({}); setEditing(null); }}>Discard</Button>
+            </div>
+          )}
           <div class="grow" />
           <span class="exec-stats" role="status">
-            {result && !loading && `${formatNumber(docs.length)} doc${docs.length === 1 ? '' : 's'} · ${result.ms} ms`}
+            {result && !loading && `${formatNumber(docs.length)} doc${docs.length === 1 ? '' : 's'} · ${result.ms} ms${result.search ? ` · searched ${formatNumber(result.search.scanned)}` : ''}`}
           </span>
           <IconButton icon="refresh" title="Refresh results (r)" onClick={refresh} />
           <label class="page-size">
@@ -516,6 +723,7 @@ function Viewer({ init }: { init: CollectionInit }) {
             {rangeStart}–{rangeEnd}
             {count?.count !== null && count?.count !== undefined && <> of {count.exact ? '' : '~'}{formatCompact(count.count)}</>}
             {count?.timedOut && ' of many'}
+            {result?.search && !result.search.done && result.search.scanned !== -1 && <> of {formatNumber(result.search.matched)}+</>}
           </span>
           <IconButton icon="chevron-left" title="Previous page (p)" disabled={page === 0 || loading} onClick={() => applied && void run(applied, page - 1, pageSize, { keepCount: true })} />
           <IconButton icon="chevron-right" title="Next page (n)" disabled={!result?.hasMore || loading} onClick={() => applied && void run(applied, page + 1, pageSize, { keepCount: true })} />
@@ -529,10 +737,23 @@ function Viewer({ init }: { init: CollectionInit }) {
             <IconButton icon="close" title="Dismiss" onClick={() => setError(null)} />
           </div>
         )}
+        {loading && progress && (
+          <div class="search-status" role="status">
+            <Icon name="search" />
+            Searching: {formatNumber(progress.scanned)}{progress.total ? ` of ~${formatCompact(progress.total)}` : ''} documents, {formatNumber(progress.matched)} match{progress.matched === 1 ? '' : 'es'} so far
+          </div>
+        )}
+        {!loading && result?.search?.near && (
+          <div class="search-status warn" role="status"><Icon name="info" /> No exact matches. Showing close matches instead.</div>
+        )}
+        {!loading && result?.search?.timedOut && (
+          <div class="search-status warn" role="status"><Icon name="warning" /> The search stopped at its time limit after {formatNumber(result.search.scanned)} documents, so there may be more. Press Next to continue, or raise "mongoViewer.textSearchTimeoutMs".</div>
+        )}
         {explain && <ExplainPanel explain={explain} canCreate={init.canWrite} onClose={() => setExplain(null)} onCopy={actions.onCopy} onChanged={() => void doExplain()} />}
 
-        <main class="results">
+        <main class="results" ref={resultsRef}>
           {docs.length > 0 ? (
+            <EditContext.Provider value={editApi}>
             <DocsView
               view={view}
               docs={docs}
@@ -546,10 +767,11 @@ function Viewer({ init }: { init: CollectionInit }) {
               cursor={cursor}
               onCursor={setCursor}
             />
+            </EditContext.Provider>
           ) : !loading && result ? (
             <div class="center-message">
               <Icon name="search" />
-              <div>{applied && (applied.filter || applied.limit) ? 'No documents match this query.' : 'This collection is empty.'}</div>
+              <div>{result.search ? `No documents contain "${applied?.filter}".` : applied && (applied.filter || applied.limit) ? 'No documents match this query.' : 'This collection is empty.'}</div>
               {init.canWrite && !(applied?.filter) && <Button onClick={() => void api('insertDocument').catch(reportError)}>Insert a document</Button>}
             </div>
           ) : !loading && !result && !error ? (
@@ -576,19 +798,16 @@ function Viewer({ init }: { init: CollectionInit }) {
   );
 }
 
-type DialogState =
-  | { kind: 'editField'; doc: WireDoc; path: string[]; text: string }
-  | { kind: 'addField'; doc: WireDoc; parent: string[]; name: string; text: string };
+type DialogState = { kind: 'addField'; doc: WireDoc; parent: string[]; name: string; text: string };
 
 function FieldDialog({ state, onClose, onSaved }: { state: DialogState; fields: FieldSuggestion[]; onClose: () => void; onSaved: (msg: string) => void }) {
   const [text, setText] = useState(state.text);
-  const [name, setName] = useState(state.kind === 'addField' ? state.name : '');
+  const [name, setName] = useState(state.name);
   const [error, setError] = useState<string | null>(null);
-  const isAdd = state.kind === 'addField';
 
   const submit = async () => {
-    const path = state.kind === 'addField' ? [...state.parent, ...name.trim().split('.')] : state.path;
-    if (isAdd && !name.trim()) {
+    const path = [...state.parent, ...name.trim().split('.')];
+    if (!name.trim()) {
       setError('Enter a field name.');
       return;
     }
@@ -598,7 +817,7 @@ function FieldDialog({ state, onClose, onSaved }: { state: DialogState; fields: 
     }
     try {
       await api('updateField', { id: state.doc.id!, path, value: text });
-      onSaved(isAdd ? 'Field added' : 'Field updated');
+      onSaved('Field added');
     } catch (e) {
       const err = e as RpcFailure;
       if (err.message !== 'Cancelled') setError(err.message);
@@ -606,13 +825,11 @@ function FieldDialog({ state, onClose, onSaved }: { state: DialogState; fields: 
   };
 
   return (
-    <Dialog title={isAdd ? 'Add Field' : `Edit ${state.kind === 'editField' ? state.path.join('.') : ''}`} onClose={onClose} width={520}>
-      {isAdd && (
-        <label class="form-field">
-          <span>Field name</span>
-          <input class="input" value={name} placeholder="address.city" onInput={(e) => setName(e.currentTarget.value)} onKeyDown={(e) => { if (e.key === 'Enter') void submit(); }} />
-        </label>
-      )}
+    <Dialog title="Add Field" onClose={onClose} width={520}>
+      <label class="form-field">
+        <span>Field name</span>
+        <input class="input" value={name} placeholder="address.city" onInput={(e) => setName(e.currentTarget.value)} onKeyDown={(e) => { if (e.key === 'Enter') void submit(); }} />
+      </label>
       <label class="form-field">
         <span>Value</span>
         <CodeInput value={text} onChange={setText} onSubmit={() => void submit()} mode="value" minRows={2} label="Value" invalid={!!error} placeholder='"text", 42, true, ISODate("2024-01-01"), Decimal128("9.99")' />

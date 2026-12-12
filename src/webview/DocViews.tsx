@@ -1,8 +1,11 @@
 // Table, JSON and Tree renderers for documents. Used by the collection viewer,
 // the aggregation preview and playground results.
-import { useMemo, useRef, useState } from 'preact/hooks';
+import type { ComponentChildren } from 'preact';
+import { createContext } from 'preact';
+import { useContext, useMemo, useRef, useState } from 'preact/hooks';
 import { formatKey, scalarToShell, TYPE_LABELS, wireToCopyText, wireToShell, type Wire, type WireDoc } from '../shared/wire';
-import { Icon, IconButton, openMenu, type MenuItem } from './ui';
+import { Button, Icon, IconButton, openMenu, type MenuItem } from './ui';
+import { CodeInput } from './CodeInput';
 
 export type ViewMode = 'table' | 'json' | 'tree';
 
@@ -12,11 +15,29 @@ export interface DocActions {
   onCopy: (text: string, label?: string) => void;
   onDuplicate?: (doc: WireDoc) => void;
   onDelete?: (doc: WireDoc) => void;
-  onEditField?: (doc: WireDoc, path: string[], value: Wire) => void;
   onAddField?: (doc: WireDoc, parent: string[]) => void;
   onRemoveField?: (doc: WireDoc, path: string[]) => void;
   onFilterBy?: (path: string[], value: Wire) => void;
 }
+
+export const pathKey = (path: string[]) => path.join('\0');
+
+export interface StagedField { path: string[]; text: string; original?: string }
+
+/** Inline editing. Edits are staged here and only reach MongoDB when the user presses Update. */
+export interface EditApi {
+  start: (doc: WireDoc, path: string[], value: Wire | undefined) => void;
+  editingInitial: (docId: string, path: string[]) => string | undefined;
+  commit: (text: string) => string | null;
+  cancelEdit: () => void;
+  staged: (docId: string, path: string[]) => StagedField | undefined;
+  dirtyCount: (docId: string) => number;
+  update: (docId: string) => void;
+  discard: (docId: string) => void;
+  saving: (docId: string) => boolean;
+}
+
+export const EditContext = createContext<EditApi | null>(null);
 
 const VALUE_CLASS: Partial<Record<Wire['t'], string>> = {
   str: 'v-string', int: 'v-number', dbl: 'v-number', long: 'v-number', dec: 'v-number', bool: 'v-bool', null: 'v-null', undef: 'v-null',
@@ -43,7 +64,7 @@ function cellText(w: Wire): string {
   }
 }
 
-function fieldMenu(doc: WireDoc, path: string[], value: Wire, a: DocActions): MenuItem[] {
+function fieldMenu(doc: WireDoc, path: string[], value: Wire, a: DocActions, edit: EditApi | null): MenuItem[] {
   const items: MenuItem[] = [
     { label: 'Copy Value', icon: 'copy', onSelect: () => a.onCopy(wireToCopyText(value), 'value') },
     { label: 'Copy as Shell Literal', onSelect: () => a.onCopy(wireToShell(value, true), 'value') },
@@ -52,10 +73,10 @@ function fieldMenu(doc: WireDoc, path: string[], value: Wire, a: DocActions): Me
   if (a.onFilterBy && value.t !== 'obj' && value.t !== 'arr') {
     items.push({ separator: true }, { label: 'Filter by This Value', icon: 'filter', onSelect: () => a.onFilterBy!(path, value) });
   }
-  if (a.onEditField && path[0] !== '_id') {
+  if (edit && doc.id && path[0] !== '_id') {
     items.push(
       { separator: true },
-      { label: 'Edit Value…', icon: 'edit', onSelect: () => a.onEditField!(doc, path, value) },
+      { label: 'Edit Value', icon: 'edit', hint: 'Double-click', onSelect: () => edit.start(doc, path, value) },
       { label: value.t === 'obj' ? 'Add Field Here…' : 'Add Field…', icon: 'add', onSelect: () => a.onAddField?.(doc, value.t === 'obj' ? path : path.slice(0, -1)) },
       { label: 'Remove Field', icon: 'trash', danger: true, onSelect: () => a.onRemoveField?.(doc, path) },
     );
@@ -66,7 +87,7 @@ function fieldMenu(doc: WireDoc, path: string[], value: Wire, a: DocActions): Me
 
 function documentMenu(doc: WireDoc, a: DocActions): MenuItem[] {
   const items: MenuItem[] = [];
-  if (a.onOpen) items.push({ label: 'Open Document', icon: 'go-to-file', hint: 'Double-click', onSelect: () => a.onOpen!(doc) });
+  if (a.onOpen) items.push({ label: 'Edit Document in a Tab', icon: 'go-to-file', onSelect: () => a.onOpen!(doc) });
   items.push({ label: 'Copy Document', icon: 'json', onSelect: () => a.onCopy(wireToShell(doc.value, true), 'document') });
   if (a.onDuplicate) items.push({ label: 'Duplicate Document', icon: 'files', onSelect: () => a.onDuplicate!(doc) });
   if (a.onDelete) items.push({ label: 'Delete Document', icon: 'trash', danger: true, onSelect: () => a.onDelete!(doc) });
@@ -75,6 +96,105 @@ function documentMenu(doc: WireDoc, a: DocActions): MenuItem[] {
 
 export function ScalarValue({ w }: { w: Wire }) {
   return <span class={VALUE_CLASS[w.t] ?? ''}>{scalarToShell(w)}</span>;
+}
+
+/** Double-clicking a field edits it. Where editing isn't possible, it opens the document to read. */
+function useFieldDoubleClick(doc: WireDoc, path: string[], value: Wire | undefined, actions: DocActions) {
+  const edit = useContext(EditContext);
+  return (e: MouseEvent) => {
+    e.stopPropagation();
+    if (edit && doc.id) edit.start(doc, path, value);
+    else actions.onOpen?.(doc);
+  };
+}
+
+function InlineEditor({ initial, edit, label }: { initial: string; edit: EditApi; label: string }) {
+  const [text, setText] = useState(initial);
+  const [error, setError] = useState<string | null>(null);
+  const finished = useRef(false);
+  const commit = (fromBlur: boolean) => {
+    if (finished.current) return;
+    const problem = edit.commit(text);
+    if (problem) {
+      // Clicking away keeps an invalid value open, so nothing is lost silently.
+      setError(problem);
+      return;
+    }
+    finished.current = true;
+    void fromBlur;
+  };
+  return (
+    <div class="inline-editor" onClick={(e) => e.stopPropagation()} onDblClick={(e) => e.stopPropagation()} onContextMenu={(e) => e.stopPropagation()}>
+      <CodeInput
+        value={text}
+        onChange={(v) => { setText(v); setError(null); }}
+        onSubmit={() => commit(false)}
+        onEscape={() => { finished.current = true; edit.cancelEdit(); }}
+        onBlur={() => commit(true)}
+        mode="value"
+        label={`Edit ${label}`}
+        autoFocus
+        selectAll
+        invalid={!!error}
+      />
+      {error
+        ? <div class="query-error" role="alert"><Icon name="error" /> {error}</div>
+        : <div class="inline-hint">Enter to keep · Esc to cancel · nothing is saved until you press Update</div>}
+    </div>
+  );
+}
+
+/** A field's value: the normal rendering, its unsaved edit, or the editor. */
+function EditableValue({ doc, path, children, label }: { doc: WireDoc; path: string[]; children: ComponentChildren; label?: string }) {
+  const edit = useContext(EditContext);
+  if (!edit || !doc.id) return <>{children}</>;
+  const initial = edit.editingInitial(doc.id, path);
+  if (initial !== undefined) return <InlineEditor initial={initial} edit={edit} label={label ?? path.join('.')} />;
+  const staged = edit.staged(doc.id, path);
+  if (staged) return <span class="staged" title="Edited, not saved yet. Press Update to save it.">{staged.text}</span>;
+  return <>{children}</>;
+}
+
+// Row and card actions ----------------------------------------------------------
+
+export interface FoldControls {
+  canExpand: boolean;
+  canCollapse: boolean;
+  expandAll: () => void;
+  collapseAll: () => void;
+}
+
+function UpdateButtons({ docId, edit }: { docId: string; edit: EditApi }) {
+  const count = edit.dirtyCount(docId);
+  const saving = edit.saving(docId);
+  return (
+    <span class="update-buttons" onDblClick={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()}>
+      <Button primary small disabled={saving} title={`Save ${count} edited field${count === 1 ? '' : 's'} to the database`} onClick={() => edit.update(docId)}>
+        <Icon name="check" /> Update
+      </Button>
+      <Button small disabled={saving} title="Discard the edits on this document" onClick={() => edit.discard(docId)}>Cancel</Button>
+    </span>
+  );
+}
+
+function RowActions({ doc, actions, fold }: { doc: WireDoc; actions: DocActions; fold?: FoldControls }) {
+  const edit = useContext(EditContext);
+  const dirty = !!(edit && doc.id && edit.dirtyCount(doc.id) > 0);
+  return (
+    <span class={`row-actions${dirty ? ' dirty' : ''}`} onDblClick={(e) => e.stopPropagation()}>
+      {dirty && <UpdateButtons docId={doc.id!} edit={edit!} />}
+      {!dirty && (
+        <>
+          {fold?.canExpand && <IconButton icon="expand-all" title="Expand all fields" onClick={fold.expandAll} />}
+          {fold?.canCollapse && <IconButton icon="collapse-all" title="Collapse all fields" onClick={fold.collapseAll} />}
+          {actions.onOpen && <IconButton icon="edit" title="Edit document in a tab" onClick={() => actions.onOpen!(doc)} />}
+          <IconButton icon="copy" title="Copy document" onClick={() => actions.onCopy(wireToShell(doc.value, true), 'document')} />
+          {actions.onDuplicate && <IconButton icon="files" title="Duplicate document" onClick={() => actions.onDuplicate!(doc)} />}
+          {actions.onDelete && <IconButton icon="trash" title="Delete document" onClick={() => actions.onDelete!(doc)} />}
+        </>
+      )}
+    </span>
+  );
 }
 
 // Table -------------------------------------------------------------------------
@@ -98,8 +218,34 @@ export function columnsOf(docs: WireDoc[]): string[] {
   return [...seen];
 }
 
+function TableCell({ doc, column, value, actions, width }: { doc: WireDoc; column: string; value: Wire | undefined; actions: DocActions; width?: number }) {
+  const edit = useContext(EditContext);
+  const onDblClick = useFieldDoubleClick(doc, [column], value, actions);
+  const isEditing = !!(edit && doc.id && edit.editingInitial(doc.id, [column]) !== undefined);
+  const isStaged = !!(edit && doc.id && edit.staged(doc.id, [column]));
+  const idClass = column === '_id' ? 'col-id' : '';
+  const style = width && !isEditing ? { maxWidth: `${width}px`, minWidth: `${width}px` } : undefined;
+  if (!value && !isEditing && !isStaged) {
+    return <td class={`cell-missing ${idClass}`} style={style} onDblClick={onDblClick} title="This document has no such field. Double-click to add it." />;
+  }
+  const text = value ? cellText(value) : '';
+  const cls = isEditing ? 'cell-editing' : isStaged ? 'cell-staged' : value ? (VALUE_CLASS[value.t] ?? 'v-container') : '';
+  return (
+    <td
+      class={`${cls} ${idClass}`}
+      style={style}
+      title={value && !isEditing && !isStaged ? `${TYPE_LABELS[value.t]}\n${value.t === 'obj' || value.t === 'arr' ? wireToShell(value, true).slice(0, 1000) : wireToCopyText(value).slice(0, 1000)}` : undefined}
+      onDblClick={onDblClick}
+      onContextMenu={value ? (e) => openMenu(e, fieldMenu(doc, [column], value, actions, edit)) : undefined}
+    >
+      <EditableValue doc={doc} path={[column]} label={column}>{text.length > 300 ? `${text.slice(0, 300)}…` : text}</EditableValue>
+    </td>
+  );
+}
+
 export function TableView(props: TableProps) {
   const { docs, actions, selected } = props;
+  const edit = useContext(EditContext);
   const columns = useMemo(() => columnsOf(docs).filter((c) => !props.hiddenColumns?.has(c)), [docs, props.hiddenColumns]);
   const [widths, setWidths] = useState<Record<string, number>>({});
   const resizing = useRef<{ col: string; x: number; w: number } | null>(null);
@@ -131,7 +277,7 @@ export function TableView(props: TableProps) {
         <thead>
           <tr>
             {canSelect && (
-              <th class="col-check">
+              <th class="col-check" title="Select all documents on this page">
                 <input type="checkbox" aria-label="Select all on this page" checked={allSelected} onChange={() => props.onToggleAll?.()} />
               </th>
             )}
@@ -148,7 +294,7 @@ export function TableView(props: TableProps) {
                 >
                   <span class="th-label">{c}</span>
                   {dir ? <Icon name={dir > 0 ? 'arrow-up' : 'arrow-down'} /> : null}
-                  <span class="resizer" onMouseDown={(e) => startResize(e, c)} onClick={(e) => e.stopPropagation()} />
+                  <span class="resizer" title="Drag to resize this column" onMouseDown={(e) => startResize(e, c)} onClick={(e) => e.stopPropagation()} />
                 </th>
               );
             })}
@@ -159,12 +305,12 @@ export function TableView(props: TableProps) {
           {docs.map((doc, i) => {
             const map = doc.value.t === 'obj' ? new Map(doc.value.e) : new Map<string, Wire>();
             const isSelected = !!(doc.id && selected?.has(doc.id));
+            const dirty = !!(edit && doc.id && edit.dirtyCount(doc.id) > 0);
             return (
               <tr
                 key={doc.id ?? i}
-                class={`${isSelected ? 'selected' : ''}${props.cursor === i ? ' cursor' : ''}`}
+                class={`${isSelected ? 'selected' : ''}${props.cursor === i ? ' cursor' : ''}${dirty ? ' dirty' : ''}`}
                 onClick={() => props.onCursor?.(i)}
-                onDblClick={() => actions.onOpen?.(doc)}
                 onContextMenu={(e) => openMenu(e, documentMenu(doc, actions))}
               >
                 {canSelect && (
@@ -172,28 +318,14 @@ export function TableView(props: TableProps) {
                     <input
                       type="checkbox"
                       aria-label="Select document"
+                      title="Select this document"
                       checked={isSelected}
                       disabled={!doc.id}
                       onClick={(e) => { if (doc.id) { e.preventDefault(); props.onToggleSelect!(doc.id, e.shiftKey); } }}
                     />
                   </td>
                 )}
-                {columns.map((c) => {
-                  const v = map.get(c);
-                  if (!v) return <td key={c} class={`cell-missing ${c === '_id' ? 'col-id' : ''}`} />;
-                  const text = cellText(v);
-                  return (
-                    <td
-                      key={c}
-                      class={`${VALUE_CLASS[v.t] ?? 'v-container'} ${c === '_id' ? 'col-id' : ''}`}
-                      style={widths[c] ? { maxWidth: `${widths[c]}px`, minWidth: `${widths[c]}px` } : undefined}
-                      title={`${TYPE_LABELS[v.t]}\n${v.t === 'obj' || v.t === 'arr' ? wireToShell(v, true).slice(0, 1000) : wireToCopyText(v).slice(0, 1000)}`}
-                      onContextMenu={(e) => openMenu(e, fieldMenu(doc, [c], v, actions))}
-                    >
-                      {text.length > 300 ? `${text.slice(0, 300)}…` : text}
-                    </td>
-                  );
-                })}
+                {columns.map((c) => <TableCell key={c} doc={doc} column={c} value={map.get(c)} actions={actions} width={widths[c]} />)}
                 {(actions.onOpen || actions.onDelete) && <td class="col-actions"><RowActions doc={doc} actions={actions} /></td>}
               </tr>
             );
@@ -204,25 +336,64 @@ export function TableView(props: TableProps) {
   );
 }
 
-function RowActions({ doc, actions }: { doc: WireDoc; actions: DocActions }) {
-  return (
-    <span class="row-actions" onDblClick={(e) => e.stopPropagation()}>
-      {actions.onOpen && <IconButton icon="edit" title="Open document" onClick={() => actions.onOpen!(doc)} />}
-      <IconButton icon="copy" title="Copy document" onClick={() => actions.onCopy(wireToShell(doc.value, true), 'document')} />
-      {actions.onDuplicate && <IconButton icon="files" title="Duplicate document" onClick={() => actions.onDuplicate!(doc)} />}
-      {actions.onDelete && <IconButton icon="trash" title="Delete document" onClick={() => actions.onDelete!(doc)} />}
-    </span>
-  );
+// Expand and collapse -----------------------------------------------------------
+
+interface Fold extends FoldControls {
+  isOpen: (path: string[]) => boolean;
+  toggle: (path: string[]) => void;
+}
+
+/** Arrays short enough to stay on one line in JSON view have nothing to expand. */
+function isInlineArray(w: Wire): boolean {
+  return w.t === 'arr' && w.a.length <= 8 && w.a.every((x) => x.t !== 'obj' && x.t !== 'arr') && wireToShell(w, false).length < 70;
+}
+
+function foldablePaths(root: Wire, skipInline: boolean): { path: string[]; depth: number; count: number }[] {
+  const out: { path: string[]; depth: number; count: number }[] = [];
+  const walk = (w: Wire, path: string[], depth: number) => {
+    if (w.t === 'obj') {
+      if (depth > 0 && w.e.length) out.push({ path, depth, count: w.e.length });
+      for (const [k, v] of w.e) walk(v, [...path, k], depth + 1);
+    } else if (w.t === 'arr') {
+      if (skipInline && isInlineArray(w)) return;
+      if (depth > 0 && w.a.length) out.push({ path, depth, count: w.a.length });
+      w.a.forEach((v, i) => walk(v, [...path, String(i)], depth + 1));
+    }
+  };
+  walk(root, [], 0);
+  return out;
+}
+
+function useFold(doc: WireDoc, skipInline: boolean, openByDefault: (depth: number, count: number) => boolean): Fold {
+  const all = useMemo(() => foldablePaths(doc.value, skipInline), [doc.value, skipInline]);
+  const [open, setOpen] = useState<Set<string>>(() => new Set(all.filter((p) => openByDefault(p.depth, p.count)).map((p) => pathKey(p.path))));
+  const keys = all.map((p) => pathKey(p.path));
+  return {
+    isOpen: (path) => path.length === 0 || open.has(pathKey(path)),
+    toggle: (path) => setOpen((prev) => {
+      const next = new Set(prev);
+      const key = pathKey(path);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    }),
+    canExpand: keys.some((k) => !open.has(k)),
+    canCollapse: keys.some((k) => open.has(k)),
+    expandAll: () => setOpen(new Set(keys)),
+    collapseAll: () => setOpen(new Set()),
+  };
 }
 
 // JSON --------------------------------------------------------------------------
 
-function JsonNode({ k, w, doc, path, actions, depth, comma }: {
-  k?: string; w: Wire; doc: WireDoc; path: string[]; actions: DocActions; depth: number; comma: boolean;
+function JsonNode({ k, w, doc, path, actions, fold, comma }: {
+  k?: string; w: Wire; doc: WireDoc; path: string[]; actions: DocActions; fold: Fold; comma: boolean;
 }) {
+  const edit = useContext(EditContext);
+  const onDblClick = useFieldDoubleClick(doc, path, w, actions);
+  const isRoot = path.length === 0;
   const isContainer = w.t === 'obj' || w.t === 'arr';
   const count = w.t === 'obj' ? w.e.length : w.t === 'arr' ? w.a.length : 0;
-  const [open, setOpen] = useState(depth < 3 && count < 60);
   const keyEl = k !== undefined ? (
     <>
       <span class="j-key">{formatKey(k)}</span>
@@ -230,30 +401,34 @@ function JsonNode({ k, w, doc, path, actions, depth, comma }: {
     </>
   ) : null;
   const menu = (e: MouseEvent) => {
-    if (path.length) openMenu(e, fieldMenu(doc, path, w, actions));
+    if (!isRoot) openMenu(e, fieldMenu(doc, path, w, actions, edit));
     else openMenu(e, documentMenu(doc, actions));
   };
-  if (!isContainer || count === 0) {
+  const lineDbl = isRoot ? undefined : onDblClick;
+  const stagedOrEditing = !!(edit && doc.id && (edit.staged(doc.id, path) || edit.editingInitial(doc.id, path) !== undefined));
+
+  if (stagedOrEditing || !isContainer || count === 0) {
     return (
-      <div class="j-line" onContextMenu={menu}>
+      <div class="j-line" onContextMenu={menu} onDblClick={lineDbl}>
         <span class="j-chevron" />
         {keyEl}
-        {isContainer ? <span class="j-punct">{w.t === 'obj' ? '{}' : '[]'}</span> : <ScalarValue w={w} />}
+        <EditableValue doc={doc} path={path} label={k}>
+          {isContainer ? <span class="j-punct">{w.t === 'obj' ? '{}' : '[]'}</span> : <ScalarValue w={w} />}
+        </EditableValue>
         {comma && <span class="j-punct">,</span>}
       </div>
     );
   }
   const [o, c] = w.t === 'obj' ? ['{', '}'] : ['[', ']'];
-  const inline = w.t === 'arr' && count <= 8 && w.a.every((x) => x.t !== 'obj' && x.t !== 'arr') && wireToShell(w, false).length < 70;
-  if (inline && w.t === 'arr') {
+  if (w.t === 'arr' && isInlineArray(w)) {
     return (
-      <div class="j-line" onContextMenu={menu}>
+      <div class="j-line" onContextMenu={menu} onDblClick={lineDbl}>
         <span class="j-chevron" />
         {keyEl}
         <span class="j-punct">[</span>
         {w.a.map((x, i) => (
           <>
-            <ScalarValue w={x} />
+            <InlineArrayItem doc={doc} path={[...path, String(i)]} value={x} actions={actions} />
             {i < count - 1 && <span class="j-punct">, </span>}
           </>
         ))}
@@ -262,17 +437,21 @@ function JsonNode({ k, w, doc, path, actions, depth, comma }: {
       </div>
     );
   }
+  const open = fold.isOpen(path);
+  const noun = w.t === 'obj' ? (count === 1 ? 'field' : 'fields') : (count === 1 ? 'item' : 'items');
   return (
     <div>
-      <div class="j-line" onContextMenu={menu}>
-        <button type="button" class="j-chevron toggle" aria-expanded={open} aria-label={open ? 'Collapse' : 'Expand'} onClick={(e) => { e.stopPropagation(); setOpen(!open); }}>
-          <Icon name={open ? 'chevron-down' : 'chevron-right'} />
-        </button>
+      <div class="j-line" onContextMenu={menu} onDblClick={lineDbl}>
+        {isRoot ? <span class="j-chevron" /> : (
+          <button type="button" class="j-chevron toggle" aria-expanded={open} aria-label={open ? 'Collapse' : 'Expand'} title={open ? 'Collapse' : 'Expand'} onClick={(e) => { e.stopPropagation(); fold.toggle(path); }} onDblClick={(e) => e.stopPropagation()}>
+            <Icon name={open ? 'chevron-down' : 'chevron-right'} />
+          </button>
+        )}
         {keyEl}
         <span class="j-punct">{o}</span>
         {!open && (
           <>
-            <button type="button" class="j-summary" onClick={(e) => { e.stopPropagation(); setOpen(true); }}>{count} {w.t === 'obj' ? (count === 1 ? 'field' : 'fields') : (count === 1 ? 'item' : 'items')}</button>
+            <button type="button" class="j-summary" title={`Expand ${count} ${noun}`} onClick={(e) => { e.stopPropagation(); fold.toggle(path); }} onDblClick={(e) => e.stopPropagation()}>{count} {noun}</button>
             <span class="j-punct">{c}</span>
             {comma && <span class="j-punct">,</span>}
           </>
@@ -282,12 +461,42 @@ function JsonNode({ k, w, doc, path, actions, depth, comma }: {
         <>
           <div class="j-children">
             {w.t === 'obj'
-              ? w.e.map(([ck, cv], i) => <JsonNode key={ck} k={ck} w={cv} doc={doc} path={[...path, ck]} actions={actions} depth={depth + 1} comma={i < count - 1} />)
-              : w.a.map((cv, i) => <JsonNode key={i} w={cv} doc={doc} path={[...path, String(i)]} actions={actions} depth={depth + 1} comma={i < count - 1} />)}
+              ? w.e.map(([ck, cv], i) => <JsonNode key={ck} k={ck} w={cv} doc={doc} path={[...path, ck]} actions={actions} fold={fold} comma={i < count - 1} />)
+              : w.t === 'arr' ? w.a.map((cv, i) => <JsonNode key={i} w={cv} doc={doc} path={[...path, String(i)]} actions={actions} fold={fold} comma={i < count - 1} />) : null}
           </div>
           <div class="j-line"><span class="j-chevron" /><span class="j-punct">{c}</span>{comma && <span class="j-punct">,</span>}</div>
         </>
       )}
+    </div>
+  );
+}
+
+function InlineArrayItem({ doc, path, value, actions }: { doc: WireDoc; path: string[]; value: Wire; actions: DocActions }) {
+  const onDblClick = useFieldDoubleClick(doc, path, value, actions);
+  return (
+    <span class="j-item" onDblClick={onDblClick}>
+      <EditableValue doc={doc} path={path}><ScalarValue w={value} /></EditableValue>
+    </span>
+  );
+}
+
+const JSON_OPEN_BY_DEFAULT = (depth: number, count: number) => depth < 3 && count < 60;
+
+function JsonCard({ doc, actions, isCursor, isSelected, onCursor, onToggleSelect }: {
+  doc: WireDoc; actions: DocActions; isCursor: boolean; isSelected: boolean; onCursor?: () => void; onToggleSelect?: (id: string, range: boolean) => void;
+}) {
+  const fold = useFold(doc, true, JSON_OPEN_BY_DEFAULT);
+  const edit = useContext(EditContext);
+  const dirty = !!(edit && doc.id && edit.dirtyCount(doc.id) > 0);
+  return (
+    <div class={`doc-card${isCursor ? ' cursor' : ''}${isSelected ? ' selected' : ''}${dirty ? ' dirty' : ''}`} onClick={onCursor}>
+      <div class="card-tools" onDblClick={(e) => e.stopPropagation()}>
+        <RowActions doc={doc} actions={actions} fold={fold} />
+        {onToggleSelect && doc.id && (
+          <input type="checkbox" aria-label="Select document" title="Select this document" checked={isSelected} onClick={(e) => { e.preventDefault(); e.stopPropagation(); onToggleSelect(doc.id!, e.shiftKey); }} />
+        )}
+      </div>
+      <JsonNode w={doc.value} doc={doc} path={[]} actions={actions} fold={fold} comma={false} />
     </div>
   );
 }
@@ -298,20 +507,7 @@ export function JsonView({ docs, actions, cursor, onCursor, selected, onToggleSe
   return (
     <div class="doc-list json-view">
       {docs.map((doc, i) => (
-        <div
-          class={`doc-card${cursor === i ? ' cursor' : ''}${doc.id && selected?.has(doc.id) ? ' selected' : ''}`}
-          key={doc.id ?? i}
-          onClick={() => onCursor?.(i)}
-          onDblClick={() => actions.onOpen?.(doc)}
-        >
-          <div class="card-tools" onDblClick={(e) => e.stopPropagation()}>
-            {onToggleSelect && doc.id && (
-              <input type="checkbox" aria-label="Select document" checked={!!selected?.has(doc.id)} onClick={(e) => { e.preventDefault(); e.stopPropagation(); onToggleSelect(doc.id!, e.shiftKey); }} />
-            )}
-            <RowActions doc={doc} actions={actions} />
-          </div>
-          <JsonNode w={doc.value} doc={doc} path={[]} actions={actions} depth={0} comma={false} />
-        </div>
+        <JsonCard key={doc.id ?? i} doc={doc} actions={actions} isCursor={cursor === i} isSelected={!!(doc.id && selected?.has(doc.id))} onCursor={onCursor ? () => onCursor(i) : undefined} onToggleSelect={onToggleSelect} />
       ))}
     </div>
   );
@@ -319,28 +515,64 @@ export function JsonView({ docs, actions, cursor, onCursor, selected, onToggleSe
 
 // Tree --------------------------------------------------------------------------
 
-function TreeRow({ k, w, doc, path, actions, depth }: { k: string; w: Wire; doc: WireDoc; path: string[]; actions: DocActions; depth: number }) {
-  const isContainer = (w.t === 'obj' && w.e.length > 0) || (w.t === 'arr' && w.a.length > 0);
-  const [open, setOpen] = useState(depth < 1);
+function TreeRow({ k, w, doc, path, actions, depth, fold }: { k: string; w: Wire; doc: WireDoc; path: string[]; actions: DocActions; depth: number; fold: Fold }) {
+  const edit = useContext(EditContext);
+  const onDblClick = useFieldDoubleClick(doc, path, w, actions);
+  const stagedOrEditing = !!(edit && doc.id && (edit.staged(doc.id, path) || edit.editingInitial(doc.id, path) !== undefined));
+  const isContainer = !stagedOrEditing && ((w.t === 'obj' && w.e.length > 0) || (w.t === 'arr' && w.a.length > 0));
+  const open = isContainer && fold.isOpen(path);
   return (
     <>
       <div
         class="t-row"
         style={{ paddingLeft: `${depth * 16 + 4}px` }}
-        onClick={() => { if (isContainer) setOpen(!open); }}
-        onContextMenu={(e) => openMenu(e, fieldMenu(doc, path, w, actions))}
+        onClick={() => { if (isContainer) fold.toggle(path); }}
+        onDblClick={onDblClick}
+        onContextMenu={(e) => openMenu(e, fieldMenu(doc, path, w, actions, edit))}
       >
         <span class="t-chevron">{isContainer && <Icon name={open ? 'chevron-down' : 'chevron-right'} />}</span>
         <span class="t-key">{k}</span>
-        <span class="t-value">{w.t === 'obj' || w.t === 'arr' ? <span class="v-container">{summary(w)}</span> : <ScalarValue w={w} />}</span>
+        <span class="t-value">
+          <EditableValue doc={doc} path={path} label={k}>
+            {w.t === 'obj' || w.t === 'arr' ? <span class="v-container">{summary(w)}</span> : <ScalarValue w={w} />}
+          </EditableValue>
+        </span>
         <span class="t-type">{TYPE_LABELS[w.t]}</span>
       </div>
-      {open && isContainer && (w.t === 'obj'
-        ? w.e.map(([ck, cv]) => <TreeRow key={ck} k={ck} w={cv} doc={doc} path={[...path, ck]} actions={actions} depth={depth + 1} />)
+      {open && (w.t === 'obj'
+        ? w.e.map(([ck, cv]) => <TreeRow key={ck} k={ck} w={cv} doc={doc} path={[...path, ck]} actions={actions} depth={depth + 1} fold={fold} />)
         : w.t === 'arr'
-          ? w.a.map((cv, i) => <TreeRow key={i} k={String(i)} w={cv} doc={doc} path={[...path, String(i)]} actions={actions} depth={depth + 1} />)
+          ? w.a.map((cv, i) => <TreeRow key={i} k={String(i)} w={cv} doc={doc} path={[...path, String(i)]} actions={actions} depth={depth + 1} fold={fold} />)
           : null)}
     </>
+  );
+}
+
+const TREE_OPEN_BY_DEFAULT = () => false;
+
+function TreeCard({ doc, index, actions, isCursor, isSelected, onCursor, onToggleSelect }: {
+  doc: WireDoc; index: number; actions: DocActions; isCursor: boolean; isSelected: boolean; onCursor?: () => void; onToggleSelect?: (id: string, range: boolean) => void;
+}) {
+  const fold = useFold(doc, false, TREE_OPEN_BY_DEFAULT);
+  const edit = useContext(EditContext);
+  const dirty = !!(edit && doc.id && edit.dirtyCount(doc.id) > 0);
+  const fields = doc.value.t === 'obj' ? doc.value.e : [];
+  const idField = fields.find(([k]) => k === '_id')?.[1];
+  return (
+    <div class={`doc-card${isCursor ? ' cursor' : ''}${isSelected ? ' selected' : ''}${dirty ? ' dirty' : ''}`} onClick={onCursor}>
+      <div class="tree-head" onContextMenu={(e) => openMenu(e, documentMenu(doc, actions))}>
+        <Icon name="symbol-object" />
+        <span class="tree-title">{idField ? cellText(idField) : `Document ${index + 1}`}</span>
+        <span class="tree-count">{fields.length} fields</span>
+        <div class="card-tools" onDblClick={(e) => e.stopPropagation()}>
+          <RowActions doc={doc} actions={actions} fold={fold} />
+          {onToggleSelect && doc.id && (
+            <input type="checkbox" aria-label="Select document" title="Select this document" checked={isSelected} onClick={(e) => { e.preventDefault(); e.stopPropagation(); onToggleSelect(doc.id!, e.shiftKey); }} />
+          )}
+        </div>
+      </div>
+      {fields.map(([k, v]) => <TreeRow key={k} k={k} w={v} doc={doc} path={[k]} actions={actions} depth={0} fold={fold} />)}
+    </div>
   );
 }
 
@@ -349,31 +581,9 @@ export function TreeView({ docs, actions, cursor, onCursor, selected, onToggleSe
 }) {
   return (
     <div class="doc-list tree-view">
-      {docs.map((doc, i) => {
-        const fields = doc.value.t === 'obj' ? doc.value.e : [];
-        const idField = fields.find(([k]) => k === '_id')?.[1];
-        return (
-          <div
-            class={`doc-card${cursor === i ? ' cursor' : ''}${doc.id && selected?.has(doc.id) ? ' selected' : ''}`}
-            key={doc.id ?? i}
-            onClick={() => onCursor?.(i)}
-            onDblClick={() => actions.onOpen?.(doc)}
-          >
-            <div class="tree-head" onContextMenu={(e) => openMenu(e, documentMenu(doc, actions))}>
-              <Icon name="symbol-object" />
-              <span class="tree-title">{idField ? cellText(idField) : `Document ${i + 1}`}</span>
-              <span class="tree-count">{fields.length} fields</span>
-              <div class="card-tools" onDblClick={(e) => e.stopPropagation()}>
-                {onToggleSelect && doc.id && (
-                  <input type="checkbox" aria-label="Select document" checked={!!selected?.has(doc.id)} onClick={(e) => { e.preventDefault(); e.stopPropagation(); onToggleSelect(doc.id!, e.shiftKey); }} />
-                )}
-                <RowActions doc={doc} actions={actions} />
-              </div>
-            </div>
-            {fields.map(([k, v]) => <TreeRow key={k} k={k} w={v} doc={doc} path={[k]} actions={actions} depth={0} />)}
-          </div>
-        );
-      })}
+      {docs.map((doc, i) => (
+        <TreeCard key={doc.id ?? i} doc={doc} index={i} actions={actions} isCursor={cursor === i} isSelected={!!(doc.id && selected?.has(doc.id))} onCursor={onCursor ? () => onCursor(i) : undefined} onToggleSelect={onToggleSelect} />
+      ))}
     </div>
   );
 }

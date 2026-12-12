@@ -1,6 +1,6 @@
 // A small syntax-highlighted input with field and operator autocomplete. It's a
 // transparent textarea over a highlighted layer, far lighter than embedding Monaco.
-import { useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { highlight, tokenize } from '../shared/shell';
 import { QUERY_OPERATORS, UPDATE_OPERATORS, VALUE_HELPERS } from '../shared/operators';
 
@@ -22,6 +22,36 @@ const QUOTE = /["'`]/;
 const PAIRS: Record<string, string> = { '{': '}', '[': ']', '(': ')', '"': '"', "'": "'", '`': '`' };
 const CLOSERS = new Set(['}', ']', ')', '"', "'", '`']);
 
+const OPENERS: Record<string, string> = { '{': '}', '[': ']', '(': ')' };
+
+/**
+ * The bracket next to the caret and its partner, as in VS Code. Brackets inside strings
+ * don't count. `other` is null when the bracket has no partner.
+ */
+export function matchBrackets(text: string, caret: number): { at: number; other: number | null } | null {
+  const toks = tokenize(text).filter((t) => t.type === 'punct' && (OPENERS[t.text] || CLOSERS.has(t.text)));
+  const stack: number[] = [];
+  const partner = new Map<number, number>();
+  for (let i = 0; i < toks.length; i++) {
+    if (OPENERS[toks[i].text]) {
+      stack.push(i);
+    } else {
+      const open = stack[stack.length - 1];
+      if (open !== undefined && OPENERS[toks[open].text] === toks[i].text) {
+        stack.pop();
+        partner.set(open, i);
+        partner.set(i, open);
+      }
+    }
+  }
+  const index = toks.findIndex((t) => t.start === caret - 1 && CLOSERS.has(t.text));
+  const found = index >= 0 ? index : toks.findIndex((t) => t.start === caret);
+  const fallback = found >= 0 ? found : toks.findIndex((t) => t.start === caret - 1);
+  if (fallback < 0) return null;
+  const other = partner.get(fallback);
+  return { at: toks[fallback].start, other: other === undefined ? null : toks[other].start };
+}
+
 const keyText = (path: string) => (/^[A-Za-z_$][\w$]*$/.test(path) ? path : JSON.stringify(path));
 
 function computeCompletions(text: string, cursor: number, mode: CompletionMode, fields: FieldSuggestion[], explicit: boolean): CompletionState | null {
@@ -41,7 +71,8 @@ function computeCompletions(text: string, cursor: number, mode: CompletionMode, 
   }
   const top = stack[stack.length - 1];
   const prev = sig[sig.length - 1]?.text;
-  const keyPos = (top === '{' && (prev === '{' || prev === ',')) || (!top && !prev && mode !== 'value' && mode !== 'stage');
+  // A filter without braces may be plain text to search for, so it gets no field suggestions.
+  const keyPos = (top === '{' && (prev === '{' || prev === ',')) || (!top && !prev && mode !== 'value' && mode !== 'stage' && mode !== 'filter');
   const valuePos = prev === ':' || top === '[' || top === '(' || (mode === 'value' && !top);
   const lower = partial.toLowerCase();
   if (!partial && !explicit) return null;
@@ -84,9 +115,15 @@ export interface CodeInputProps {
   fields?: FieldSuggestion[];
   /** Called the first time autocomplete could use field names. */
   onNeedFields?: () => void;
+  onEscape?: () => void;
+  onBlur?: () => void;
   invalid?: boolean;
   label?: string;
   autoFocus?: boolean;
+  /** Select the existing text when focused. */
+  selectAll?: boolean;
+  /** Show the text as plain words, not as code. */
+  plainText?: boolean;
   minRows?: number;
   id?: string;
 }
@@ -99,19 +136,37 @@ export function CodeInput(props: CodeInputProps) {
   const [active, setActive] = useState(0);
   const navigated = useRef(false);
   const [focused, setFocused] = useState(false);
+  const [caret, setCaret] = useState<number | null>(null);
   const mode = props.mode ?? 'filter';
 
+  const brackets = useMemo(() => (focused && caret !== null && !props.plainText ? matchBrackets(value, caret) : null), [value, caret, focused, props.plainText]);
+
   const spans = useMemo(() => {
+    if (props.plainText) return [value];
     const out: preact.ComponentChildren[] = [];
     let pos = 0;
     for (const h of highlight(value)) {
       if (h.start > pos) out.push(value.slice(pos, h.start));
-      out.push(<span class={`tok-${h.cls}`}>{value.slice(h.start, h.end)}</span>);
+      let extra = '';
+      if (brackets && (h.start === brackets.at || h.start === brackets.other)) extra = brackets.other === null ? ' bracket-unmatched' : ' bracket-match';
+      out.push(<span class={`tok-${h.cls}${extra}`}>{value.slice(h.start, h.end)}</span>);
       pos = h.end;
     }
     if (pos < value.length) out.push(value.slice(pos));
     return out;
-  }, [value]);
+  }, [value, brackets, props.plainText]);
+
+  // The caret also moves with arrow keys and clicks, which don't change the text.
+  useEffect(() => {
+    if (!focused) return;
+    const update = () => {
+      const el = ta.current;
+      if (el && document.activeElement === el) setCaret(el.selectionStart === el.selectionEnd ? el.selectionStart : null);
+    };
+    update();
+    document.addEventListener('selectionchange', update);
+    return () => document.removeEventListener('selectionchange', update);
+  }, [focused, value]);
 
   useLayoutEffect(() => {
     const el = ta.current;
@@ -126,6 +181,7 @@ export function CodeInput(props: CodeInputProps) {
 
   useLayoutEffect(() => {
     if (props.autoFocus) ta.current?.focus();
+    if (props.selectAll) ta.current?.select();
   }, []);
 
   const refresh = (text: string, cursor: number, explicit = false) => {
@@ -174,6 +230,10 @@ export function CodeInput(props: CodeInputProps) {
         return;
       }
     }
+    if (e.key === 'Escape') {
+      props.onEscape?.();
+      return;
+    }
     if (e.key === ' ' && e.ctrlKey) {
       e.preventDefault();
       refresh(value, el.selectionStart, true);
@@ -185,7 +245,8 @@ export function CodeInput(props: CodeInputProps) {
       props.onSubmit?.();
       return;
     }
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    // Don't check altKey: on many layouts, French included, { and [ are typed with Option or AltGr.
+    if (e.metaKey || e.isComposing) return;
     const { selectionStart: a, selectionEnd: b } = el;
     if (PAIRS[e.key]) {
       const isQuote = QUOTE.test(e.key);
@@ -237,7 +298,7 @@ export function CodeInput(props: CodeInputProps) {
         }}
         onKeyDown={onKeyDown}
         onFocus={() => { setFocused(true); props.onNeedFields?.(); }}
-        onBlur={() => { setFocused(false); setTimeout(() => setCompletion(null), 120); }}
+        onBlur={() => { setFocused(false); setTimeout(() => setCompletion(null), 120); props.onBlur?.(); }}
       />
       {completion && focused && (
         <div class="completions" role="listbox">

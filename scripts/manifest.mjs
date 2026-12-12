@@ -211,6 +211,7 @@ const manifest = {
       'mongoViewer.defaultView': { type: 'string', enum: ['table', 'json', 'tree'], default: 'table', description: 'Display mode for newly opened collections.' },
       'mongoViewer.queryTimeoutMs': { type: 'number', default: 30000, minimum: 1000, description: 'Server-side time limit (maxTimeMS) applied to queries from the collection viewer.' },
       'mongoViewer.countTimeoutMs': { type: 'number', default: 3000, minimum: 100, description: 'Time limit for filtered counts. Counts that exceed it are skipped rather than blocking the viewer.' },
+      'mongoViewer.textSearchTimeoutMs': { type: 'number', default: 120000, minimum: 1000, description: 'A text search in the filter box stops scanning after this time and shows what it found.' },
       'mongoViewer.connectTimeoutMs': { type: 'number', default: 8000, minimum: 500, description: 'How long to wait for a server when connecting.' },
       'mongoViewer.schemaSampleSize': { type: 'number', default: 500, minimum: 10, maximum: 10000, description: 'Number of documents sampled by the schema viewer.' },
       'mongoViewer.showSystemCollections': { type: 'boolean', default: false, description: 'Show system.* collections in the sidebar.' },

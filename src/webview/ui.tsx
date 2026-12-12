@@ -7,13 +7,15 @@ export function Icon({ name, spin }: { name: string; spin?: boolean }) {
 
 export function IconButton(props: {
   icon: string; title: string; onClick?: (e: MouseEvent) => void; disabled?: boolean; active?: boolean; danger?: boolean; label?: string; class?: string;
+  /** A short accessible name, when the tooltip is longer. Defaults to the tooltip. */
+  'aria-label'?: string;
 }) {
   return (
     <button
       type="button"
       class={`icon-btn${props.active ? ' active' : ''}${props.danger ? ' danger' : ''}${props.label ? ' with-label' : ''} ${props.class ?? ''}`}
       title={props.title}
-      aria-label={props.title}
+      aria-label={props['aria-label'] ?? props.title}
       disabled={props.disabled}
       onClick={(e) => { e.stopPropagation(); props.onClick?.(e); }}
     >
@@ -24,14 +26,16 @@ export function IconButton(props: {
 }
 
 export function Button(props: {
-  onClick?: () => void; children: ComponentChildren; primary?: boolean; disabled?: boolean; title?: string; danger?: boolean; type?: 'button' | 'submit';
+  onClick?: () => void; children: ComponentChildren; primary?: boolean; disabled?: boolean; title?: string; danger?: boolean; type?: 'button' | 'submit'; small?: boolean;
 }) {
   return (
     <button
       type={props.type ?? 'button'}
-      class={`btn${props.primary ? ' primary' : ''}${props.danger ? ' danger' : ''}`}
+      class={`btn${props.primary ? ' primary' : ''}${props.danger ? ' danger' : ''}${props.small ? ' small' : ''}`}
       disabled={props.disabled}
       title={props.title}
+      // Pressing a button must not blur an open field editor first, or the click can miss.
+      onMouseDown={props.small ? (e) => e.preventDefault() : undefined}
       onClick={props.onClick}
     >
       {props.children}

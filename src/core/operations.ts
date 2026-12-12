@@ -387,6 +387,38 @@ export async function removeField(coll: Collection, id: string, path: string[]):
   if (res.matchedCount === 0) throw new Error('This document no longer exists.');
 }
 
+export interface FieldSet { path: string[]; value: string; expected?: string }
+
+/**
+ * Saves several edited fields of one document in a single update. Each field is also
+ * compared to the value the user saw, so a change made elsewhere isn't overwritten
+ * by accident. Only the edited fields are written.
+ */
+export async function updateFields(coll: Collection, id: string, sets: FieldSet[], opts: { force?: boolean } = {}): Promise<'ok' | 'conflict' | 'gone'> {
+  if (sets.length === 0) throw new Error('Nothing to update.');
+  const $set: Document = {};
+  const filter: Document = { _id: decodeId(id) };
+  for (const f of sets) {
+    const p = fieldPath(f.path);
+    try {
+      Object.defineProperty($set, p, { value: parseEditableValue(f.value), enumerable: true, writable: true, configurable: true });
+    } catch (err) {
+      throw new FieldError('value', new Error(`${p}: ${(err as Error).message}`));
+    }
+    if (opts.force) continue;
+    if (f.expected === undefined) filter[p] = { $exists: false };
+    else {
+      try {
+        filter[p] = { $eq: parseEditableValue(f.expected) };
+      } catch { /* The original can't be compared, so don't guard this field. */ }
+    }
+  }
+  const res = await coll.updateOne(filter, { $set });
+  if (res.matchedCount > 0) return 'ok';
+  const exists = await coll.countDocuments({ _id: filter._id }, { limit: 1 });
+  return exists ? 'conflict' : 'gone';
+}
+
 export function parseUpdate(text: string): Document | Document[] {
   let parsed: Document | Document[] | undefined;
   try {

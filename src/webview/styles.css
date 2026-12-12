@@ -140,7 +140,8 @@ input[type='checkbox'] { accent-color: var(--vscode-button-background); margin: 
 }
 .code-layer { position: absolute; inset: 0; pointer-events: none; color: var(--vscode-input-foreground); overflow: hidden; }
 .code-input textarea { position: relative; display: block; width: 100%; min-height: 22px; resize: none; overflow: hidden; background: transparent; color: transparent; caret-color: var(--vscode-editorCursor-foreground, var(--vscode-foreground)); outline: none; }
-.code-input textarea::selection { background: var(--vscode-editor-selectionBackground); color: transparent; }
+/* The text shows through from the layer underneath, so the selection color must let it through. */
+.code-input textarea::selection { background: color-mix(in srgb, var(--vscode-editor-selectionBackground, #264f78) 55%, transparent); color: transparent; }
 .code-placeholder { color: var(--vscode-input-placeholderForeground); }
 .tok-key { color: var(--mv-key); }
 .tok-operator { color: var(--mv-op); }
@@ -149,6 +150,8 @@ input[type='checkbox'] { accent-color: var(--vscode-button-background); margin: 
 .tok-constant { color: var(--mv-bool); }
 .tok-func { color: var(--mv-func); }
 .tok-regex { color: var(--mv-date); }
+.bracket-match { background: var(--vscode-editorBracketMatch-background, rgba(0, 100, 0, 0.3)); box-shadow: inset 0 0 0 1px var(--vscode-editorBracketMatch-border, rgba(128, 128, 128, 0.6)); border-radius: 1px; opacity: 1; }
+.bracket-unmatched { color: var(--mv-danger); box-shadow: inset 0 0 0 1px var(--mv-danger); border-radius: 1px; opacity: 1; }
 .tok-comment { color: var(--mv-muted); font-style: italic; }
 .tok-punct { color: var(--vscode-input-foreground); opacity: 0.8; }
 .tok-error { color: var(--mv-danger); }
@@ -209,8 +212,37 @@ input[type='checkbox'] { accent-color: var(--vscode-button-background); margin: 
 /* Row actions float over the last cells on hover, and take up no space otherwise. */
 .doc-table th.col-actions, .doc-table td.col-actions { position: sticky; right: 96px; width: 0; min-width: 0; max-width: 0; padding: 0; border: 0; overflow: visible; z-index: 2; }
 .doc-table th.col-actions { background: transparent; }
-.row-actions { position: absolute; left: 2px; top: 1px; display: inline-flex; visibility: hidden; padding: 0 2px; border-radius: 3px; background: var(--vscode-editorWidget-background, var(--vscode-editor-background)); box-shadow: 0 0 4px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.3)); }
-.doc-card .row-actions { position: static; box-shadow: none; background: transparent; }
+.row-actions { position: absolute; left: 0; top: 1px; transform: translateX(calc(96px - 100%)); display: inline-flex; align-items: center; gap: 1px; visibility: hidden; padding: 0 2px; border-radius: 3px; background: var(--vscode-editorWidget-background, var(--vscode-editor-background)); box-shadow: 0 0 4px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.3)); }
+.doc-card .row-actions { position: static; transform: none; box-shadow: none; background: transparent; }
+.row-actions.dirty { visibility: visible; padding: 1px 2px; }
+.update-buttons { display: inline-flex; gap: 4px; }
+.btn.small { height: 20px; padding: 0 7px; font-size: 0.92em; font-family: var(--vscode-font-family); }
+.btn.small .codicon { font-size: 12px; }
+
+/* Inline editing */
+.inline-editor { display: flex; flex-direction: column; gap: 2px; min-width: 240px; flex: 1 1 auto; font-family: var(--vscode-font-family); white-space: normal; position: relative; z-index: 6; }
+.t-value .inline-editor, .j-line .inline-editor { max-width: 720px; }
+.inline-hint { color: var(--mv-muted); font-size: 0.85em; }
+.staged { color: var(--vscode-gitDecoration-modifiedResourceForeground, #e2c08d); background: var(--vscode-diffEditor-insertedTextBackground, rgba(155, 185, 85, 0.15)); border-radius: 2px; padding: 0 2px; white-space: pre-wrap; font-family: var(--mv-code); }
+.doc-table td.cell-editing { overflow: visible; max-width: none; white-space: normal; min-width: 260px; vertical-align: top; padding: 2px 4px; }
+.doc-table td.cell-staged { max-width: 320px; }
+.doc-table td.cell-staged .staged { white-space: nowrap; }
+.doc-table tbody tr.dirty td { box-shadow: inset 0 1px 0 var(--vscode-gitDecoration-modifiedResourceForeground, #e2c08d), inset 0 -1px 0 var(--vscode-gitDecoration-modifiedResourceForeground, #e2c08d); }
+.doc-table tbody tr.dirty td.col-actions { box-shadow: none; }
+.doc-card.dirty { border-color: var(--vscode-gitDecoration-modifiedResourceForeground, #e2c08d); }
+.j-item { display: inline; }
+.t-value .staged { display: inline-block; }
+
+.pending-edits { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; color: var(--vscode-gitDecoration-modifiedResourceForeground, #e2c08d); white-space: nowrap; }
+
+/* Text search */
+.field-label.search-mode { display: inline-flex; align-items: center; gap: 3px; color: var(--vscode-foreground); font-weight: 600; }
+.field-label.search-mode .codicon { font-size: 13px; }
+.search-status { display: flex; align-items: center; gap: 6px; flex: none; padding: 3px 10px; color: var(--mv-muted); font-size: 0.92em; border-bottom: 1px solid var(--mv-border); }
+.search-status.warn { color: var(--mv-warn); }
+::highlight(mv-search) { background-color: var(--vscode-editor-findMatchHighlightBackground, rgba(234, 92, 0, 0.33)); color: inherit; }
+
+.mv-tooltip { position: fixed; z-index: 200; display: none; max-width: 420px; max-height: 60vh; overflow: hidden; padding: 3px 7px; border-radius: 3px; pointer-events: none; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.92em; line-height: 1.35; background: var(--vscode-editorHoverWidget-background, var(--vscode-editorWidget-background)); color: var(--vscode-editorHoverWidget-foreground, var(--vscode-foreground)); border: 1px solid var(--vscode-editorHoverWidget-border, var(--mv-border)); box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.36)); }
 .row-actions .icon-btn { height: 20px; min-width: 20px; }
 .row-actions .codicon { font-size: 14px; }
 tr:hover .row-actions, tr.cursor .row-actions, .doc-card:hover .row-actions, .doc-card.cursor .row-actions { visibility: visible; }
@@ -246,7 +278,7 @@ tr:hover .row-actions, tr.cursor .row-actions, .doc-card:hover .row-actions, .do
 .tree-head { display: flex; align-items: center; gap: 6px; padding-bottom: 3px; }
 .tree-title { color: var(--mv-oid); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-count { color: var(--mv-muted); font-family: var(--vscode-font-family); font-size: 0.9em; flex: none; }
-.t-row { display: flex; align-items: flex-start; gap: 6px; min-height: 20px; line-height: 20px; cursor: default; }
+.t-row { display: flex; align-items: flex-start; gap: 6px; min-height: 20px; line-height: 20px; cursor: default; user-select: none; }
 .t-row:hover { background: var(--mv-hover); }
 .t-chevron { display: inline-flex; width: 14px; flex: none; align-items: center; height: 20px; }
 .t-chevron .codicon { font-size: 13px; }
