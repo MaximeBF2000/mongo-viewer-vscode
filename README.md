@@ -2,6 +2,24 @@
 
 Connect, inspect, search, query, edit and debug MongoDB data without leaving VS Code. It covers everyday development work that would otherwise need Atlas Data Explorer or Compass.
 
+![A collection in the table view, with the connections sidebar](docs/screenshots/table.png)
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/aggregation.png" alt="Aggregation builder, stage by stage" /></td>
+    <td><img src="docs/screenshots/schema.png" alt="Schema analysis: types, presence and examples per field" /></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/ai-query.png" alt="A query written by a local Ollama model from a plain sentence" /></td>
+    <td><img src="docs/screenshots/explain.png" alt="Query plan with a suggested index" /></td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/screenshots/playground.png" alt="A playground script and its results" /></td>
+  </tr>
+</table>
+
+<sub>Screenshots from the end-to-end tests: the real extension in VS Code, on seeded test data.</sub>
+
 ## Getting started
 
 1. Open **Mongo Viewer** in the Activity Bar.
